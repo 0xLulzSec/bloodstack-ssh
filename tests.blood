@@ -284,7 +284,8 @@ test "negotiation is client preference first match" {
     assert n.kex == "curve25519-sha256"
     assert n.host_key == "ssh-ed25519"
     assert n.encryption_c2s == "chacha20-poly1305@openssh.com"
-    assert n.mac_c2s == "hmac-sha2-256"
+    // AEAD encryption carries an implicit MAC.
+    assert n.mac_c2s.is_empty() && n.mac_s2c.is_empty()
     assert n.compression_s2c == "none"
     assert n.language_c2s.is_empty()
     // Client order wins even when the server prefers the other one.
@@ -537,4 +538,75 @@ test "glob matching" {
     assert glob_match("EXAMPLE.com", "example.COM")
     assert !glob_match("a*b*c", "acb")
     assert glob_match("a*b*c", "aXXbYYc")
+}
+
+test "priv-sealing reader cursor invariant" {
+    let r = reader_new([1, 2, 3])
+    assert r.position() == 0 && r.remaining() == 3
+    assert r.u8() is .Ok(1)
+    assert r.position() == 1 && r.remaining() == 2
+    assert r.bytes(2) is .Ok(_)
+    assert r.position() == 3 && r.remaining() == 0
+    assert r.u8() is .Err(_)
+    assert r.expect_end() is .Ok(_)
+}
+
+test "audit: mpint zero and negative key components" {
+    assert mpint_validate([0]) is .Err(_)
+    assert mpint_validate(Vec.new<u8>()) is .Ok(_)
+    assert mpint_decode_u64([0]) is .Err(_)
+    // RSA: negative / zero / e=1 components refused at parse+build.
+    assert build_host_key_rsa([128], [0, 201]) is .Err(_)
+    assert build_host_key_rsa([3], [128]) is .Err(_)
+    assert build_host_key_rsa([0], [0, 201]) is .Err(_)
+    assert build_host_key_rsa([1], [0, 201]) is .Err(_)
+    assert build_host_key_rsa([3], [0, 200]) is .Err(_)
+    assert build_host_key_rsa([3], [0, 201]) is .Ok(_)
+    // ECDSA signature r/s: negative and zero refused.
+    let inner = put_string_bytes(Vec.new<u8>(), [128])
+    let inner2 = put_string_bytes(inner, [1])
+    assert build_signature("ecdsa-sha2-nistp256", inner2) is .Err(_)
+    let inner3 = put_string_bytes(Vec.new<u8>(), Vec.new<u8>())
+    let inner4 = put_string_bytes(inner3, [1])
+    assert build_signature("ecdsa-sha2-nistp256", inner4) is .Err(_)
+    let inner5 = put_string_bytes(Vec.new<u8>(), [1])
+    let inner6 = put_string_bytes(inner5, [2])
+    assert build_signature("ecdsa-sha2-nistp256", inner6) is .Ok(_)
+}
+
+test "audit: packet alignment and aead negotiation" {
+    // packet_length 7: total 11, not a multiple of 8.
+    let misaligned: Vec<u8> = [0, 0, 0, 7, 5, 20, 0, 0, 0, 0, 0]
+    assert try_decode_packet(misaligned).state == DECODE_ERROR
+    assert decode_packet(misaligned) is .Err(_)
+    // Multiple of 8 but not of the AES block size 16: payload 7
+    // with padding 4 totals 16... use padding 12 (total 24).
+    let payload7a: Vec<u8> = [20, 1, 2, 3, 4, 5, 6]
+    let pad24 = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 12 { break }
+        pad24.push(0)
+        i = i + 1
+    }
+    let packet24 = ok_bytes(encode_packet(payload7a, pad24))
+    assert packet24.len() == 24
+    assert decode_packet_block(packet24, 16) is .Err(_)
+    assert encode_packet_block(payload7a, pad24, 16) is .Err(_)
+    let payload7: Vec<u8> = [20, 1, 2, 3, 4, 5, 6]
+    let pad7 = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= padding_len_for(7, 16) { break }
+        pad7.push(0)
+        j = j + 1
+    }
+    let packet16 = ok_bytes(encode_packet_block(payload7, pad7, 16))
+    assert packet16.len() % 16 == 0
+    assert decode_packet_block(packet16, 16) is .Ok(_)
+    assert is_aead_cipher("chacha20-poly1305@openssh.com")
+    assert is_aead_cipher("aes256-gcm@openssh.com")
+    assert !is_aead_cipher("aes256-ctr")
+    assert cipher_block_size("aes256-gcm@openssh.com") == 16
+    assert cipher_block_size("chacha20-poly1305@openssh.com") == 8
 }

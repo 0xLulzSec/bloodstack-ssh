@@ -153,9 +153,12 @@ pub fn hex_decode(s: str) -> Result<Vec<u8>, str> {
 
 // ---------- reader over a byte vector ----------
 
+// Cursor state is priv: a consumer rewriting pos past the end
+// would underflow remaining() and could skip wire bytes a
+// verifier already accounted for. Read via position()/remaining().
 pub struct Reader {
-    data: Vec<u8>
-    pos: u64
+    priv data: Vec<u8>
+    priv pos: u64
 }
 
 pub fn reader_new(data: Vec<u8>) -> Reader {
@@ -326,6 +329,11 @@ pub fn name_list_contains(names: Vec<str>, want: str) -> bool {
 // A leading 0x00 is present only when the next byte has its high bit
 // set; a leading 0xff only when the next byte has its high bit clear.
 pub fn mpint_validate(raw: Vec<u8>) -> Result<u64, str> {
+    // Zero is the empty string; a single 0x00 is a non-canonical
+    // zero a second parser may read as a distinct value.
+    if raw.len() == 1 && raw[0] == 0 {
+        return .Err("mpint zero must be the empty string")
+    }
     if raw.len() >= 2 {
         if raw[0] == 0 && raw[1] < 128 {
             return .Err("mpint has a redundant leading zero")
@@ -565,13 +573,23 @@ pub fn padding_len_for(payload_len: u64, block_size: u64) -> u64 {
 }
 
 pub fn encode_packet(payload: Vec<u8>, padding: Vec<u8>) -> Result<Vec<u8>, str> {
+    encode_packet_block(payload, padding, 8)
+}
+
+// encode_packet for a cipher whose block size exceeds 8 (AES-GCM
+// and CBC use 16): the whole packet, length field included, must
+// be a multiple of max(block_size, 8) (RFC 4253 section 6). AEAD
+// stream ciphers (chacha20-poly1305@openssh.com) align to 8.
+pub fn encode_packet_block(payload: Vec<u8>, padding: Vec<u8>,
+        block_size: u64) -> Result<Vec<u8>, str> {
     if payload.is_empty() { return .Err("packet payload is empty") }
     if padding.len() < MIN_PADDING { return .Err("packet padding is shorter than 4 bytes") }
     if padding.len() > 255 { return .Err("packet padding exceeds 255 bytes") }
     let packet_length = 1 + payload.len() + padding.len()
     if packet_length > MAX_PACKET_LENGTH { return .Err("packet exceeds maximum length") }
-    if (4 + packet_length) % 8 != 0 {
-        return .Err("packet size is not a multiple of 8")
+    let block = if block_size < 8 { 8 } else { block_size }
+    if (4 + packet_length) % block != 0 {
+        return .Err("packet size is not a multiple of the cipher block size")
     }
     let out = put_u32(Vec.new<u8>(), packet_length)
     out = put_u8(out, padding.len())
@@ -613,6 +631,14 @@ priv fn decode_error(msg: str) -> PacketDecode {
 // immediately rather than buffered towards). On OK, `consumed` is the
 // number of input bytes the packet occupied.
 pub fn try_decode_packet(data: Vec<u8>) -> PacketDecode {
+    try_decode_packet_block(data, 8)
+}
+
+// try_decode_packet with the negotiated cipher block size: a
+// packet whose total size is not a multiple of max(block_size, 8)
+// is a framing error, refused as soon as the length is known
+// rather than buffered towards a size no conforming peer sends.
+pub fn try_decode_packet_block(data: Vec<u8>, block_size: u64) -> PacketDecode {
     if data.len() < 4 {
         return PacketDecode {
             state: DECODE_NEED_MORE,
@@ -628,6 +654,10 @@ pub fn try_decode_packet(data: Vec<u8>) -> PacketDecode {
     if packet_length < 6 { return decode_error("packet_length is too small") }
     if packet_length > MAX_PACKET_LENGTH {
         return decode_error("packet_length exceeds maximum")
+    }
+    let block = if block_size < 8 { 8 } else { block_size }
+    if (4 + packet_length) % block != 0 {
+        return decode_error("packet size is not a multiple of the cipher block size")
     }
     if data.len() < 4 + packet_length {
         return PacketDecode {
@@ -658,7 +688,11 @@ pub fn try_decode_packet(data: Vec<u8>) -> PacketDecode {
 
 // Exact decode: the input must be precisely one packet.
 pub fn decode_packet(data: Vec<u8>) -> Result<Packet, str> {
-    let d = try_decode_packet(data)
+    decode_packet_block(data, 8)
+}
+
+pub fn decode_packet_block(data: Vec<u8>, block_size: u64) -> Result<Packet, str> {
+    let d = try_decode_packet_block(data, block_size)
     if d.state == DECODE_NEED_MORE { return .Err("truncated packet") }
     if d.state == DECODE_ERROR { return .Err(d.error) }
     if d.consumed != data.len() { return .Err("trailing bytes after packet") }

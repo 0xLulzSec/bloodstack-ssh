@@ -79,7 +79,17 @@ pub fn parse_host_key(blob: Vec<u8>) -> Result<HostKey, str> {
         let n = match r.mpint_raw() { .Ok(v) => v, .Err(x) => return .Err(x) }
         match r.expect_end() { .Ok(_) => {}, .Err(x) => return .Err(x) }
         if e.is_empty() || n.is_empty() { return .Err("RSA key has a zero component") }
+        // mpint is signed; RSA components are not. A negative e/n
+        // (high bit set without the 0x00 prefix) is a different
+        // integer to a signed reader than to an unsigned one.
+        if e[0] >= 128 || n[0] >= 128 {
+            return .Err("RSA key component is negative")
+        }
+        if e.len() == 1 && e[0] < 3 {
+            return .Err("RSA public exponent is smaller than 3")
+        }
         if e[e.len() - 1] % 2 == 0 { return .Err("RSA public exponent is even") }
+        if n[n.len() - 1] % 2 == 0 { return .Err("RSA modulus is even") }
         key.rsa_e = e
         key.rsa_n = n
         return .Ok(key)
@@ -119,7 +129,12 @@ pub fn build_host_key_rsa(e_raw: Vec<u8>, n_raw: Vec<u8>) -> Result<Vec<u8>, str
     let out = put_string_text(Vec.new<u8>(), "ssh-rsa")
     out = match put_mpint_raw(out, e_raw) { .Ok(v) => v, .Err(x) => return .Err(x) }
     out = match put_mpint_raw(out, n_raw) { .Ok(v) => v, .Err(x) => return .Err(x) }
-    .Ok(out)
+    // Round-trip through the parser so zero/negative/even
+    // components are refused at build time, as for ECDSA.
+    match parse_host_key(out) {
+        .Ok(_) => .Ok(out),
+        .Err(e) => .Err(e),
+    }
 }
 
 pub fn build_host_key_ecdsa(curve: str, point: Vec<u8>) -> Result<Vec<u8>, str> {
@@ -160,6 +175,23 @@ pub fn parse_signature(blob: Vec<u8>) -> Result<Signature, str> {
         match inner.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
         if rv.is_empty() || sv.is_empty() {
             return .Err("ECDSA signature component is zero")
+        }
+        if rv[0] >= 128 || sv[0] >= 128 {
+            return .Err("ECDSA signature component is negative")
+        }
+        // r and s are below the curve order: at most 32/48/66
+        // bytes of magnitude for nistp256/384/521.
+        let max_len: u64 = if algorithm == "ecdsa-sha2-nistp256" { 32 }
+            else if algorithm == "ecdsa-sha2-nistp384" { 48 }
+            else if algorithm == "ecdsa-sha2-nistp521" { 66 }
+            else { 0 }
+        if max_len == 0 {
+            return .Err("unsupported ECDSA curve")
+        }
+        let r_mag = if rv[0] == 0 { rv.len() - 1 } else { rv.len() }
+        let s_mag = if sv[0] == 0 { sv.len() - 1 } else { sv.len() }
+        if r_mag > max_len || s_mag > max_len {
+            return .Err("ECDSA signature component exceeds the curve order size")
         }
     }
     .Ok(Signature { algorithm: algorithm, blob: blob.clone(), signature: signature })

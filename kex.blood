@@ -171,6 +171,24 @@ priv fn choose_language(client: Vec<str>, server: Vec<str>) -> str {
     "".clone()
 }
 
+// Ciphers with an implicit MAC (DESIGN.md): ChaCha20-Poly1305
+// and AES-GCM. Their packet alignment is 8 for ChaCha20-Poly1305
+// and 16 for AES-GCM; see encode_packet_block.
+pub fn is_aead_cipher(name: str) -> bool {
+    name == "chacha20-poly1305@openssh.com"
+        || name == "aes128-gcm@openssh.com"
+        || name == "aes256-gcm@openssh.com"
+}
+
+pub fn cipher_block_size(name: str) -> u64 {
+    if name == "aes128-gcm@openssh.com" || name == "aes256-gcm@openssh.com"
+        || name.starts_with("aes") {
+        16
+    } else {
+        8
+    }
+}
+
 pub fn negotiate(client: KexInit, server: KexInit) -> Result<Negotiated, str> {
     // Strict-kex markers ride in the kex list but are never the
     // negotiated key exchange; strip them before choosing.
@@ -193,11 +211,18 @@ pub fn negotiate(client: KexInit, server: KexInit) -> Result<Negotiated, str> {
     let enc_s2c = match choose(client.encryption_s2c, server.encryption_s2c, "encryption server-to-client") {
         .Ok(v) => v, .Err(e) => return .Err(e),
     }
-    let mac_c2s = match choose(client.mac_c2s, server.mac_c2s, "MAC client-to-server") {
-        .Ok(v) => v, .Err(e) => return .Err(e),
+    // AEAD ciphers carry an implicit MAC: the negotiated MAC is
+    // empty (never a separately keyed HMAC a caller might apply
+    // on top, or demand from a peer that offers none for AEAD).
+    let mac_c2s = if is_aead_cipher(enc_c2s) { "".clone() } else {
+        match choose(client.mac_c2s, server.mac_c2s, "MAC client-to-server") {
+            .Ok(v) => v, .Err(e) => return .Err(e),
+        }
     }
-    let mac_s2c = match choose(client.mac_s2c, server.mac_s2c, "MAC server-to-client") {
-        .Ok(v) => v, .Err(e) => return .Err(e),
+    let mac_s2c = if is_aead_cipher(enc_s2c) { "".clone() } else {
+        match choose(client.mac_s2c, server.mac_s2c, "MAC server-to-client") {
+            .Ok(v) => v, .Err(e) => return .Err(e),
+        }
     }
     let comp_c2s = match choose(client.compression_c2s, server.compression_c2s, "compression client-to-server") {
         .Ok(v) => v, .Err(e) => return .Err(e),

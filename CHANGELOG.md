@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Audit fix: `mpint` zero must be the empty string (`[0x00]`
+  rejected); RSA `e`/`n` and ECDSA signature `r`/`s` reject
+  zero/negative components (RSA also `e < 3`, even modulus;
+  ECDSA also over-order-size components); packet decoding
+  enforces cipher-block alignment (`try_decode_packet_block` /
+  `decode_packet_block` / `encode_packet_block`, 16 for AES,
+  8 for ChaCha20-Poly1305); AEAD ciphers negotiate an implicit
+  (empty) MAC via `is_aead_cipher`/`cipher_block_size` instead
+  of a separately keyed HMAC.
+
+- Priv-sealing (breaking): `Reader.data`/`Reader.pos` are now `priv`
+  (bare fields were effectively public); read via `position()` /
+  `remaining()`. New `ci-smoke.sh` with a consumer forge probe.
+
 - Library shape for registry listing (bloodbank): removed `entry` from the
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned

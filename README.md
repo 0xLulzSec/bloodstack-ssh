@@ -17,12 +17,28 @@ supply exact wire bytes.
 
 ## Install
 
-Vendor the package and add it as a path dependency in
-`package.blood`, or:
+No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-ssh@v0.1.0 --name bloodstack_ssh
+```blood
+Dep { name: "bloodstack_ssh", source: .Path { path: "../bloodstack-ssh" }, caps: [] }
 ```
+
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-ssh` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-ssh"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-ssh/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
 
 ## Quick start
 
