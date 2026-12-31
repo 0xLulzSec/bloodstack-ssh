@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
+
+## [0.1.0] - 2026-12-31
 
 - Audit fix: `mpint` zero must be the empty string (`[0x00]`
   rejected); RSA `e`/`n` and ECDSA signature `r`/`s` reject
@@ -20,8 +22,6 @@
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
-
-## 0.1.0
 
 Stage 1: protocol research and the parsing/framing foundation.
 
@@ -45,3 +45,12 @@ Stage 1: protocol research and the parsing/framing foundation.
   verification verdicts, and `authorized_keys` with options.
 - SHA-1/HMAC-SHA1 in pure Blood, solely for hashed `known_hosts`.
 - 27 tests, including OpenSSH-generated fixtures.
+
+### Known limitations
+
+- Stage 1 only: this is not yet an SSH client or server. Transport
+  encryption, authentication, and channels are later stages in
+  `DESIGN.md`; the package opens no sockets, reads no files, and
+  handles no secret material. Certificates are parsed as opaque blobs.
+
+Tested with Blood toolchain 0.0.28.
