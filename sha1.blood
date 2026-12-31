@@ -1,0 +1,119 @@
+namespace bloodstack_ssh
+
+// SHA-1 (RFC 3174) and HMAC-SHA1 (RFC 2104), in pure Blood.
+//
+// This exists for exactly one purpose: hashed known_hosts entries,
+// which store HMAC-SHA1(salt, hostname) and cannot be checked any
+// other way. The input is a hostname, not a secret, and SHA-1's
+// collision weakness does not apply to this keyed construction.
+// Do not use these functions for signatures, fingerprints or any
+// other security decision; fingerprints use SHA-256.
+
+const MASK32: u64 = 4294967295
+
+priv fn rotl32(x: u64, n: u64) -> u64 {
+    ((x << n) | (x >> (32 - n))) & MASK32
+}
+
+pub fn sha1(data: Vec<u8>) -> Vec<u8> {
+    // Padding: 0x80, zeros, then the 64-bit big-endian bit length,
+    // to a multiple of 64 bytes.
+    let msg = data.clone()
+    let bit_len = data.len() * 8
+    msg.push(128)
+    loop {
+        if msg.len() % 64 == 56 { break }
+        msg.push(0)
+    }
+    let i: u64 = 8
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        msg.push(((bit_len >> (i * 8)) & 255).to_u8())
+    }
+
+    let h0: u64 = 1732584193
+    let h1: u64 = 4023233417
+    let h2: u64 = 2562383102
+    let h3: u64 = 271733878
+    let h4: u64 = 3285377520
+
+    let chunk: u64 = 0
+    loop {
+        if chunk >= msg.len() { break }
+        let w = Vec.new<u64>()
+        let t: u64 = 0
+        loop {
+            if t >= 80 { break }
+            if t < 16 {
+                let o = chunk + t * 4
+                w.push(msg[o].to_u64() * 16777216 + msg[o + 1].to_u64() * 65536
+                    + msg[o + 2].to_u64() * 256 + msg[o + 3].to_u64())
+            } else {
+                w.push(rotl32(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1))
+            }
+            t = t + 1
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let t2: u64 = 0
+        loop {
+            if t2 >= 80 { break }
+            let f: u64 = 0
+            let k: u64 = 0
+            if t2 < 20 {
+                f = (b & c) | ((~b & MASK32) & d)
+                k = 1518500249
+            } else if t2 < 40 {
+                f = b ^ c ^ d
+                k = 1859775393
+            } else if t2 < 60 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 2400959708
+            } else {
+                f = b ^ c ^ d
+                k = 3395469782
+            }
+            let tmp = (rotl32(a, 5) + f + e + k + w[t2]) & MASK32
+            e = d
+            d = c
+            c = rotl32(b, 30)
+            b = a
+            a = tmp
+            t2 = t2 + 1
+        }
+        h0 = (h0 + a) & MASK32
+        h1 = (h1 + b) & MASK32
+        h2 = (h2 + c) & MASK32
+        h3 = (h3 + d) & MASK32
+        h4 = (h4 + e) & MASK32
+        chunk = chunk + 64
+    }
+
+    let out = Vec.new<u8>()
+    for h in [h0, h1, h2, h3, h4] {
+        out.push(((h >> 24) & 255).to_u8())
+        out.push(((h >> 16) & 255).to_u8())
+        out.push(((h >> 8) & 255).to_u8())
+        out.push((h & 255).to_u8())
+    }
+    out
+}
+
+pub fn hmac_sha1(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    let k = if key.len() > 64 { sha1(key) } else { key.clone() }
+    loop {
+        if k.len() >= 64 { break }
+        k.push(0)
+    }
+    let inner = Vec.new<u8>()
+    let outer = Vec.new<u8>()
+    for b in k {
+        inner.push(b ^ 54)
+        outer.push(b ^ 92)
+    }
+    sha1(concat_bytes(outer, sha1(concat_bytes(inner, data))))
+}

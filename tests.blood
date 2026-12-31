@@ -1,0 +1,540 @@
+namespace bloodstack_ssh
+
+// Fixtures marked OpenSSH were generated with ssh-keygen (ed25519,
+// rsa-2048, ecdsa-256) and their fingerprints cross-checked against
+// `ssh-keygen -lf`. Hashed known_hosts fixtures use a fixed salt so
+// the HMAC-SHA1 values are deterministic.
+
+const ED_B64: str = "AAAAC3NzaC1lZDI1NTE5AAAAILDWZupKu68SRVARsBzOmYOtmyR/gyDImy54rvZXAUYt"
+const ED_FP: str = "SHA256:n2pX2mTC8ezDSagUWH970eSULnh3R3jX8r4fqEHmOSw"
+const RSA_B64: str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQC9RZfwRnC2C3tItgvC3wrx8NVCfY4x0ok7NpQbRGDZEJW6wo9VQiLa5qOCVstpkL72TG6DCzjlRt+VB4dZ+jDbbMd0N3AANqdt/eJAXL4lKeUGmRsnuJIzuIyeAh0TdPd9ZwyuDYt1FVNkuzKTgDSaaxKmdE1bwNHelTcYUSIA/rS0CW0Y6ERRX+BDV+Qck09naiRKdUEmwFPdIyoPJui1yCu0DMx4hM/4wh0AS0MChUccNCjPLWwYXo4WUWh4UmL2OFTKtDgbidvOrGO9weoMtuAEyDdqMld5SE4EpAOljoDgZcv+qfavtV7fGK+rfHruVRJJDL2GzqH9XfBsKTPl"
+const RSA_FP: str = "SHA256:EbCQfH5frDfTmdTvDfuZrIkJ0JUxljE/ovQwp6xVk6U"
+const EC_B64: str = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFO2kCF2am+PUDumr44rTqq/HURdPDTaPV+bs0qBt2MgtM2uUNkaTeRe6ZNjepXbhfpBlruTujDsbxPPAzbDw2c="
+
+fn ok_bytes(move r: Result<Vec<u8>, str>) -> Vec<u8> {
+    match r { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+fn ok_str(move r: Result<str, str>) -> str {
+    match r { .Ok(v) => v, .Err(_) => "".clone() }
+}
+
+fn ed_blob() -> Vec<u8> { ok_bytes(b64_decode(ED_B64)) }
+fn rsa_blob() -> Vec<u8> { ok_bytes(b64_decode(RSA_B64)) }
+
+fn verdict_of(entries: Vec<KnownHost>, host: str, port: u64, blob: Vec<u8>) -> HostKeyVerdict {
+    match verify_host_key(entries, host, port, blob) {
+        .Ok(v) => v,
+        .Err(_) => HostKeyVerdict.Unknown,
+    }
+}
+
+fn kh(text: str) -> Vec<KnownHost> {
+    match parse_known_hosts(text) { .Ok(v) => v, .Err(_) => Vec.new<KnownHost>() }
+}
+
+// ---------- encodings ----------
+
+test "base64 roundtrip and strictness" {
+    assert b64_encode(bytes_of("hello")) == "aGVsbG8="
+    assert ok_str(str_of_bytes(ok_bytes(b64_decode("aGVsbG8=")))) == "hello"
+    assert b64_decode("aGVsbG8") is .Err(_)
+    assert b64_decode("aGVs bG8=") is .Err(_)
+    assert b64_decode("AR==") is .Err(_)
+    assert b64_decode("aGVsbG8===") is .Err(_)
+    assert b64_decode("=GVsbG8=") is .Err(_)
+    assert b64_encode(ed_blob()) == ED_B64
+}
+
+test "hex roundtrip and strictness" {
+    assert hex_encode([0, 15, 255, 171]) == "000fffab"
+    assert ok_bytes(hex_decode("000fffab")) == [0, 15, 255, 171]
+    assert hex_decode("abc") is .Err(_)
+    assert hex_decode("zz") is .Err(_)
+}
+
+test "sha1 rfc3174 vectors" {
+    assert hex_encode(sha1(bytes_of("abc")))
+        == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert hex_encode(sha1(bytes_of("")))
+        == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert hex_encode(sha1(bytes_of(
+        "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")))
+        == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+}
+
+test "hmac-sha1 rfc2202 vectors" {
+    let key = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 20 { break }
+        key.push(11)
+        i = i + 1
+    }
+    assert hex_encode(hmac_sha1(key, bytes_of("Hi There")))
+        == "b617318655057264e28bc0b6fb378c8ef146be00"
+    assert hex_encode(hmac_sha1(bytes_of("Jefe"),
+        bytes_of("what do ya want for nothing?")))
+        == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+}
+
+// ---------- wire types ----------
+
+test "reader writer roundtrip" {
+    let out = put_u8(Vec.new<u8>(), 20)
+    out = put_u32(out, 3735928559)
+    out = put_boolean(out, true)
+    out = put_string_text(out, "ssh-ed25519")
+    out = match put_name_list(out, ["a".clone(), "b@c".clone()]) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    out = match put_mpint_raw(out, mpint_encode_u64(65537)) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    let r = reader_new(out)
+    assert (match r.u8() { .Ok(v) => v, .Err(_) => 0 }) == 20
+    assert (match r.u32() { .Ok(v) => v, .Err(_) => 0 }) == 3735928559
+    assert (match r.boolean() { .Ok(v) => v, .Err(_) => false })
+    assert ok_str(r.string_text()) == "ssh-ed25519"
+    let names = match r.name_list() { .Ok(v) => v, .Err(_) => Vec.new<str>() }
+    assert names.len() == 2 && names[1] == "b@c"
+    let mp = match r.mpint_raw() { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    assert (match mpint_decode_u64(mp) { .Ok(v) => v, .Err(_) => 0 }) == 65537
+    assert r.expect_end() is .Ok(_)
+}
+
+test "reader refuses truncation and trailing bytes" {
+    let r = reader_new([0, 0, 0, 5, 65, 66])
+    assert r.string_bytes() is .Err(_)
+    let r2 = reader_new([1, 2, 3])
+    assert r2.u32() is .Err(_)
+    let r3 = reader_new([7, 8])
+    let _ = r3.u8()
+    assert r3.expect_end() is .Err(_)
+}
+
+test "name-list validation" {
+    let names = match parse_name_list("curve25519-sha256,kex-strict-c-v00@openssh.com") {
+        .Ok(v) => v, .Err(_) => Vec.new<str>(),
+    }
+    assert names.len() == 2
+    assert ok_str(join_name_list(names))
+        == "curve25519-sha256,kex-strict-c-v00@openssh.com"
+    assert parse_name_list("") is .Ok(_)
+    assert parse_name_list("a,,b") is .Err(_)
+    assert parse_name_list("a,") is .Err(_)
+    assert parse_name_list(",a") is .Err(_)
+    assert parse_name_list("has space") is .Err(_)
+}
+
+test "mpint rfc4251 examples" {
+    assert mpint_encode_u64(0).is_empty()
+    assert hex_encode(mpint_encode_u64(1111111111111111111)) != ""
+    // 0x9a378f9b2e332a7 encodes as 09 a3 78 f9 b2 e3 32 a7.
+    let decoded = match mpint_decode_u64(ok_bytes(hex_decode("09a378f9b2e332a7"))) {
+        .Ok(x) => x, .Err(_) => 0,
+    }
+    assert hex_encode(mpint_encode_u64(decoded)) == "09a378f9b2e332a7"
+    assert hex_encode(mpint_encode_u64(128)) == "0080"
+    assert hex_encode(mpint_encode_i64(0 - 4660)) == "edcc"
+    assert hex_encode(mpint_encode_i64(0 - 3735928559)) == "ff21524111"
+    assert (match mpint_decode_i64(ok_bytes(hex_decode("edcc"))) {
+        .Ok(x) => x, .Err(_) => 0,
+    }) == 0 - 4660
+}
+
+test "mpint roundtrips and canonical checks" {
+    for v in [0u64, 1, 127, 128, 255, 256, 65537, 4294967295] {
+        let back = match mpint_decode_u64(mpint_encode_u64(v)) {
+            .Ok(x) => x, .Err(_) => 999,
+        }
+        assert back == v
+    }
+    for v in [0i64, 1, 0 - 1, 0 - 128, 0 - 129, 9223372036854775807,
+        0 - 9223372036854775807 - 1] {
+        let back = match mpint_decode_i64(mpint_encode_i64(v)) {
+            .Ok(x) => x, .Err(_) => 999,
+        }
+        assert back == v
+    }
+    assert mpint_validate([0, 127]) is .Err(_)
+    assert mpint_validate([255, 128]) is .Err(_)
+    assert mpint_validate([0, 128]) is .Ok(_)
+    assert mpint_validate([255, 127]) is .Ok(_)
+    assert mpint_decode_u64([128]) is .Err(_)
+}
+
+// ---------- version exchange ----------
+
+test "version line parse and build" {
+    let v = match parse_version_line("SSH-2.0-OpenSSH_9.6\r\n") {
+        .Ok(x) => x,
+        .Err(_) => Version { protocol: "".clone(), software: "".clone(), comment: "".clone() },
+    }
+    assert v.protocol == "2.0" && v.software == "OpenSSH_9.6" && v.comment.is_empty()
+    let v2 = match parse_version_line("SSH-1.99-legacy_1.0 some comment") {
+        .Ok(x) => x,
+        .Err(_) => Version { protocol: "".clone(), software: "".clone(), comment: "".clone() },
+    }
+    assert v2.protocol == "1.99" && v2.comment == "some comment"
+    assert ok_str(build_version_line("bloodstack_ssh_0.1", ""))
+        == "SSH-2.0-bloodstack_ssh_0.1\r\n"
+    assert parse_version_line("SSH-1.5-old") is .Err(_)
+    assert parse_version_line("SSH-2.0-") is .Err(_)
+    assert parse_version_line("hello") is .Err(_)
+    assert parse_version_line("SSH-2.0-has space-in-software extra") is .Ok(_)
+    assert build_version_line("has space", "") is .Err(_)
+}
+
+// ---------- packet framing ----------
+
+test "packet framing exact bytes" {
+    assert padding_len_for(1, 8) == 10
+    assert padding_len_for(7, 8) == 4
+    assert padding_len_for(11, 8) == 8
+    assert padding_len_for(12, 8) == 7
+    assert padding_len_for(1, 16) == 10
+    let padding: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let packet = ok_bytes(encode_packet([20], padding))
+    assert hex_encode(packet) == "0000000c0a1400000000000000000000"
+    let back = match decode_packet(packet) {
+        .Ok(p) => p,
+        .Err(_) => Packet { payload: Vec.new<u8>(), padding_len: 0 },
+    }
+    assert back.payload == [20] && back.padding_len == 10
+}
+
+test "packet framing streaming and refusal" {
+    let padding: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let packet = ok_bytes(encode_packet([20], padding))
+    let two = concat_bytes(packet, packet)
+    let first = try_decode_packet(two)
+    assert first.state == DECODE_OK && first.consumed == packet.len()
+    assert try_decode_packet(packet.slice(0, 3)).state == DECODE_NEED_MORE
+    assert try_decode_packet(packet.slice(0, 10)).state == DECODE_NEED_MORE
+    // Oversized length header is refused immediately, not buffered.
+    assert try_decode_packet([255, 255, 255, 255]).state == DECODE_ERROR
+    assert try_decode_packet([0, 0, 0, 5, 4, 20, 0, 0, 0]).state == DECODE_ERROR
+    // padding_length below the minimum of 4.
+    let bad = ok_bytes(hex_decode("0000000b031402030405060708090a"))
+    assert try_decode_packet(bad).state == DECODE_ERROR
+    assert decode_packet(two) is .Err(_)
+    assert encode_packet([20], [1, 2, 3]) is .Err(_)
+    assert encode_packet([20], [1, 2, 3, 4, 5]) is .Err(_)
+    assert encode_packet(Vec.new<u8>(), padding) is .Err(_)
+}
+
+// ---------- kexinit and negotiation ----------
+
+fn sample_server() -> KexInit {
+    KexInit {
+        cookie: ok_bytes(hex_decode("101112131415161718191a1b1c1d1e1f")),
+        kex_algorithms: [
+            "sntrup761x25519-sha512".clone(),
+            "curve25519-sha256".clone(),
+            "diffie-hellman-group14-sha256".clone(),
+            "kex-strict-s-v00@openssh.com".clone(),
+        ],
+        host_key_algorithms: ["rsa-sha2-512".clone(), "ssh-ed25519".clone()],
+        encryption_c2s: ["aes256-gcm@openssh.com".clone(), "chacha20-poly1305@openssh.com".clone()],
+        encryption_s2c: ["chacha20-poly1305@openssh.com".clone(), "aes256-gcm@openssh.com".clone()],
+        mac_c2s: ["hmac-sha2-512".clone(), "hmac-sha2-256".clone()],
+        mac_s2c: ["hmac-sha2-256".clone()],
+        compression_c2s: ["none".clone(), "zlib@openssh.com".clone()],
+        compression_s2c: ["none".clone()],
+        languages_c2s: Vec.new<str>(),
+        languages_s2c: Vec.new<str>(),
+        first_kex_packet_follows: false,
+    }
+}
+
+test "kexinit roundtrip" {
+    let cookie = ok_bytes(hex_decode("000102030405060708090a0b0c0d0e0f"))
+    let client = default_kexinit(cookie)
+    let payload = ok_bytes(build_kexinit(client))
+    assert payload[0] == 20
+    let parsed = match parse_kexinit(payload) {
+        .Ok(v) => v,
+        .Err(_) => default_kexinit(cookie.clone()),
+    }
+    assert parsed.cookie == cookie
+    assert parsed.kex_algorithms[0] == "curve25519-sha256"
+    assert offers_strict_kex(parsed)
+    assert parsed.host_key_algorithms[0] == "ssh-ed25519"
+    assert !parsed.first_kex_packet_follows
+    // Rebuilding the parsed form reproduces the exact bytes.
+    assert ok_bytes(build_kexinit(parsed)) == payload
+    assert parse_kexinit([21]) is .Err(_)
+    assert parse_kexinit(payload.slice(0, payload.len() - 1)) is .Err(_)
+    assert parse_kexinit(concat_bytes(payload, [0])) is .Err(_)
+}
+
+test "negotiation is client preference first match" {
+    let cookie = ok_bytes(hex_decode("000102030405060708090a0b0c0d0e0f"))
+    let client = default_kexinit(cookie)
+    let n = match negotiate(client, sample_server()) {
+        .Ok(v) => v,
+        .Err(_) => Negotiated {
+            kex: "".clone(), host_key: "".clone(), encryption_c2s: "".clone(),
+            encryption_s2c: "".clone(), mac_c2s: "".clone(), mac_s2c: "".clone(),
+            compression_c2s: "".clone(), compression_s2c: "".clone(),
+            language_c2s: "".clone(), language_s2c: "".clone(),
+        },
+    }
+    assert n.kex == "curve25519-sha256"
+    assert n.host_key == "ssh-ed25519"
+    assert n.encryption_c2s == "chacha20-poly1305@openssh.com"
+    assert n.mac_c2s == "hmac-sha2-256"
+    assert n.compression_s2c == "none"
+    assert n.language_c2s.is_empty()
+    // Client order wins even when the server prefers the other one.
+    let picky = default_kexinit(cookie.clone())
+    picky.kex_algorithms = [
+        "diffie-hellman-group14-sha256".clone(),
+        "curve25519-sha256".clone(),
+    ]
+    let n2 = match negotiate(picky, sample_server()) {
+        .Ok(v) => v,
+        .Err(_) => n,
+    }
+    assert n2.kex == "diffie-hellman-group14-sha256"
+    // No common algorithm fails, naming the category.
+    let alien = default_kexinit(cookie.clone())
+    alien.host_key_algorithms = ["ssh-dss".clone()]
+    assert negotiate(alien, sample_server()) is .Err(_)
+}
+
+test "curve25519 exchange message codecs" {
+    let q = ok_bytes(hex_decode(
+        "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+    let init = ok_bytes(build_kex_ecdh_init(q))
+    assert init[0] == 30
+    assert ok_bytes(parse_kex_ecdh_init(init)) == q
+    assert build_kex_ecdh_init(q.slice(0, 31)) is .Err(_)
+    assert parse_kex_ecdh_init([30, 0, 0, 0, 2, 1, 2]) is .Err(_)
+
+    let sig_blob = ok_bytes(build_signature("ssh-ed25519",
+        ok_bytes(hex_decode(
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"))))
+    let reply = KexEcdhReply {
+        host_key_blob: ed_blob(),
+        q_s: q.clone(),
+        signature_blob: sig_blob.clone(),
+    }
+    let wire = ok_bytes(build_kex_ecdh_reply(reply))
+    assert wire[0] == 31
+    let parsed = match parse_kex_ecdh_reply(wire) {
+        .Ok(v) => v,
+        .Err(_) => reply,
+    }
+    assert parsed.host_key_blob == ed_blob()
+    assert parsed.q_s == q
+    assert parsed.signature_blob == sig_blob
+    assert parse_kex_ecdh_reply(init) is .Err(_)
+    assert is_newkeys(build_newkeys())
+    assert !is_newkeys([21, 0])
+}
+
+test "generic transport messages" {
+    let disc = build_disconnect(11, "bye")
+    let parsed = match parse_disconnect(disc) {
+        .Ok(v) => v,
+        .Err(_) => Disconnect { reason_code: 0, description: "".clone(), language: "".clone() },
+    }
+    assert parsed.reason_code == 11 && parsed.description == "bye"
+    let req = build_service_request("ssh-userauth")
+    assert req[0] == 5
+    let accept = put_string_text(put_u8(Vec.new<u8>(), 6), "ssh-userauth")
+    assert ok_str(parse_service_accept(accept)) == "ssh-userauth"
+    assert parse_service_accept(req) is .Err(_)
+}
+
+// ---------- host keys and signatures ----------
+
+test "host key blobs from openssh fixtures" {
+    let ed = match parse_host_key(ed_blob()) {
+        .Ok(v) => v,
+        .Err(_) => empty_host_key("".clone(), Vec.new<u8>()),
+    }
+    assert ed.algorithm == "ssh-ed25519" && ed.ed25519_key.len() == 32
+    assert ok_bytes(build_host_key_ed25519(ed.ed25519_key)) == ed_blob()
+
+    let rsa = match parse_host_key(rsa_blob()) {
+        .Ok(v) => v,
+        .Err(_) => empty_host_key("".clone(), Vec.new<u8>()),
+    }
+    assert rsa.algorithm == "ssh-rsa"
+    assert (match mpint_decode_u64(rsa.rsa_e) { .Ok(v) => v, .Err(_) => 0 }) == 65537
+    assert rsa.rsa_n.len() == 257
+    assert ok_bytes(build_host_key_rsa(rsa.rsa_e, rsa.rsa_n)) == rsa_blob()
+
+    let ec = match parse_host_key(ok_bytes(b64_decode(EC_B64))) {
+        .Ok(v) => v,
+        .Err(_) => empty_host_key("".clone(), Vec.new<u8>()),
+    }
+    assert ec.algorithm == "ecdsa-sha2-nistp256"
+    assert ec.ecdsa_curve == "nistp256"
+    assert ec.ecdsa_point.len() == 65 && ec.ecdsa_point[0] == 4
+}
+
+test "host key blob refusal" {
+    assert parse_host_key(Vec.new<u8>()) is .Err(_)
+    assert parse_host_key(ed_blob().slice(0, 20)) is .Err(_)
+    assert parse_host_key(concat_bytes(ed_blob(), [0])) is .Err(_)
+    let short = put_string_bytes(
+        put_string_text(Vec.new<u8>(), "ssh-ed25519"), [1, 2, 3])
+    assert parse_host_key(short) is .Err(_)
+    let wrong_curve = put_string_bytes(
+        put_string_text(
+            put_string_text(Vec.new<u8>(), "ecdsa-sha2-nistp256"), "nistp384"),
+        ok_bytes(b64_decode(EC_B64)).slice(0, 65))
+    assert parse_host_key(wrong_curve) is .Err(_)
+    // Certificate blobs stay opaque but keep their algorithm name.
+    let cert = put_bytes(
+        put_string_text(Vec.new<u8>(), "ssh-ed25519-cert-v01@openssh.com"),
+        [1, 2, 3, 4])
+    let parsed = match parse_host_key(cert) {
+        .Ok(v) => v,
+        .Err(_) => empty_host_key("".clone(), Vec.new<u8>()),
+    }
+    assert is_certificate_algorithm(parsed.algorithm)
+}
+
+test "fingerprints match ssh-keygen" {
+    assert fingerprint_sha256(ed_blob()) == ED_FP
+    assert fingerprint_sha256(rsa_blob()) == RSA_FP
+    assert fingerprint_matches(ed_blob(), ED_FP)
+    assert fingerprint_matches(ed_blob(), "  ${ED_FP}  ")
+    assert !fingerprint_matches(ed_blob(), RSA_FP)
+    assert !fingerprint_matches(ed_blob(), "n2pX2mTC8ezDSagUWH970eSULnh3R3jX8r4fqEHmOSw")
+}
+
+test "signature blobs and ed25519 verification" {
+    let seed: [u8; 32] = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,
+        17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]
+    let public = vec_of_32(std.crypto.ed25519_public(seed))
+    let key = match parse_host_key(ok_bytes(build_host_key_ed25519(public))) {
+        .Ok(v) => v,
+        .Err(_) => empty_host_key("".clone(), Vec.new<u8>()),
+    }
+    let data = bytes_of("exchange-hash-stand-in")
+    let raw_sig_arr = std.crypto.ed25519_sign_bytes(seed, data)
+    let raw_sig = Vec.new<u8>()
+    for b in raw_sig_arr { raw_sig.push(b) }
+    let sig = match parse_signature(ok_bytes(build_signature("ssh-ed25519", raw_sig))) {
+        .Ok(v) => v,
+        .Err(_) => Signature {
+            algorithm: "".clone(), blob: Vec.new<u8>(), signature: Vec.new<u8>(),
+        },
+    }
+    assert verify_ed25519_signature(key, sig, data)
+    assert !verify_ed25519_signature(key, sig, bytes_of("tampered"))
+    assert build_signature("ssh-ed25519", [1, 2, 3]) is .Err(_)
+    // ECDSA signature shape: string wrapping mpint r and mpint s.
+    let inner = match put_mpint_raw(Vec.new<u8>(), mpint_encode_u64(12345)) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    let inner2 = match put_mpint_raw(inner, mpint_encode_u64(67890)) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    assert build_signature("ecdsa-sha2-nistp256", inner2) is .Ok(_)
+    assert build_signature("ecdsa-sha2-nistp256", [1, 2, 3]) is .Err(_)
+}
+
+// ---------- known_hosts ----------
+
+test "known_hosts plain, port, wildcard, negation" {
+    let entries = kh(
+        "# comment\nexample.com ssh-ed25519 ${ED_B64} host comment\n[example.com]:2222 ssh-ed25519 ${ED_B64}\n*.example.org,!bad.example.org ssh-ed25519 ${ED_B64}\n")
+    assert entries.len() == 3
+    assert entries[0].comment == "host comment"
+    assert verdict_of(entries, "example.com", 22, ed_blob()) is .Match
+    assert verdict_of(entries, "EXAMPLE.com", 22, ed_blob()) is .Match
+    assert verdict_of(entries, "example.com", 2222, ed_blob()) is .Match
+    // Plain pattern does not cover a non-default port, and the
+    // bracket entry does not cover the default port.
+    assert verdict_of(entries, "example.com", 2200, ed_blob()) is .Unknown
+    assert verdict_of(entries, "www.example.org", 22, ed_blob()) is .Match
+    assert verdict_of(entries, "bad.example.org", 22, ed_blob()) is .Unknown
+    assert verdict_of(entries, "other.net", 22, ed_blob()) is .Unknown
+    // Same host, different key: Mismatch, not Unknown.
+    assert verdict_of(entries, "example.com", 22, rsa_blob()) is .Mismatch
+}
+
+test "known_hosts hashed entries" {
+    let entries = kh(
+        "|1|AAECAwQFBgcICQoLDA0ODxAREhM=|tfTk2zfUwEOJq8/nQE8s/gLfc58= ssh-ed25519 ${ED_B64}\n|1|AAECAwQFBgcICQoLDA0ODxAREhM=|XJLEd5NQ0siyJdQHu57Ej6vSlNI= ssh-ed25519 ${ED_B64}\n")
+    assert entries.len() == 2 && entries[0].hashed
+    assert verdict_of(entries, "hashed.example.com", 22, ed_blob()) is .Match
+    assert verdict_of(entries, "hashed.example.com", 2222, ed_blob()) is .Match
+    assert verdict_of(entries, "hashed.example.com", 2200, ed_blob()) is .Unknown
+    assert verdict_of(entries, "other.example.com", 22, ed_blob()) is .Unknown
+    assert verdict_of(entries, "hashed.example.com", 22, rsa_blob()) is .Mismatch
+}
+
+test "known_hosts revoked and cert-authority" {
+    let entries = kh(
+        "example.com ssh-ed25519 ${ED_B64}\n@revoked example.com ssh-ed25519 ${ED_B64}\n@cert-authority *.example.com ssh-rsa ${RSA_B64}\n")
+    // Revocation wins over the plain match for the same key.
+    assert verdict_of(entries, "example.com", 22, ed_blob()) is .Revoked
+    // A certificate presented under a covered host reports the CA.
+    let cert = put_bytes(
+        put_string_text(Vec.new<u8>(), "ssh-ed25519-cert-v01@openssh.com"),
+        [9, 9, 9])
+    assert verdict_of(entries, "host.example.com", 22, cert) is .CertAuthority
+    // The CA key itself presented plainly also reports CertAuthority.
+    assert verdict_of(entries, "host.example.com", 22, rsa_blob()) is .CertAuthority
+    assert verdict_of(entries, "elsewhere.net", 22, cert) is .Unknown
+}
+
+test "known_hosts refusal" {
+    assert parse_known_hosts("@bogus example.com ssh-ed25519 ${ED_B64}") is .Err(_)
+    assert parse_known_hosts("example.com ssh-ed25519 not!base64") is .Err(_)
+    // Key-type field disagrees with the blob.
+    assert parse_known_hosts("example.com ssh-rsa ${ED_B64}") is .Err(_)
+    assert parse_known_hosts("example.com bogus-type ${ED_B64}") is .Err(_)
+    assert parse_known_hosts("example.com ssh-ed25519") is .Err(_)
+    assert parse_known_hosts(
+        "|1|AAECAwQFBgcICQoLDA0ODxAREhM=|AAAA ssh-ed25519 ${ED_B64}") is .Err(_)
+    assert parse_known_hosts("[example.com] ssh-ed25519 ${ED_B64}") is .Err(_)
+    assert parse_known_hosts("example.com ssh-ed25519 ${ED_B64}\nbad line here") is .Err(_)
+}
+
+// ---------- authorized_keys ----------
+
+test "authorized_keys plain and with options" {
+    let entries = match parse_authorized_keys(
+        "# comment\nssh-ed25519 ${ED_B64} alice@laptop\nrestrict,pty,command=\"echo hi there\" ssh-rsa ${RSA_B64} backup key\nno-port-forwarding,from=\"*.example.com\" ecdsa-sha2-nistp256 ${EC_B64}\n") {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<AuthorizedKey>(),
+    }
+    assert entries.len() == 3
+    assert entries[0].options.is_empty()
+    assert entries[0].key_type == "ssh-ed25519"
+    assert entries[0].comment == "alice@laptop"
+    assert entries[0].key_blob == ed_blob()
+    assert entries[1].options == "restrict,pty,command=\"echo hi there\""
+    assert entries[1].key_type == "ssh-rsa"
+    assert entries[1].comment == "backup key"
+    assert entries[2].options == "no-port-forwarding,from=\"*.example.com\""
+    assert fingerprint_sha256(entries[1].key_blob) == RSA_FP
+}
+
+test "authorized_keys refusal" {
+    assert parse_authorized_keys("ssh-rsa ${ED_B64}") is .Err(_)
+    assert parse_authorized_keys("just some words") is .Err(_)
+    assert parse_authorized_keys("ssh-ed25519") is .Err(_)
+    assert parse_authorized_keys("command=\"unterminated ssh-ed25519 ${ED_B64}") is .Err(_)
+    assert parse_authorized_keys("ssh-ed25519 ${ED_B64}\ngarbage") is .Err(_)
+}
+
+test "glob matching" {
+    assert glob_match("*.example.com", "www.example.com")
+    assert glob_match("*.example.com", "example.com") == false
+    assert glob_match("host?.example.com", "host1.example.com")
+    assert glob_match("host?.example.com", "host12.example.com") == false
+    assert glob_match("*", "anything")
+    assert glob_match("EXAMPLE.com", "example.COM")
+    assert !glob_match("a*b*c", "acb")
+    assert glob_match("a*b*c", "aXXbYYc")
+}

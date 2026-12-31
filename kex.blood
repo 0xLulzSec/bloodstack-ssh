@@ -1,0 +1,326 @@
+namespace bloodstack_ssh
+
+// Key-exchange messages (RFC 4253 sections 7 and 8, RFC 8731 for
+// curve25519-sha256): SSH_MSG_KEXINIT build/parse, algorithm
+// negotiation, and the curve25519 ephemeral-key exchange messages.
+//
+// Payloads are handled as exact wire bytes. In a live connection the
+// KEXINIT payloads feed the exchange hash verbatim, so this layer
+// never re-serialises a peer's message for hashing purposes; parsing
+// is for decisions, the original bytes are for the transcript.
+
+pub const MSG_DISCONNECT: u64 = 1
+pub const MSG_IGNORE: u64 = 2
+pub const MSG_UNIMPLEMENTED: u64 = 3
+pub const MSG_DEBUG: u64 = 4
+pub const MSG_SERVICE_REQUEST: u64 = 5
+pub const MSG_SERVICE_ACCEPT: u64 = 6
+pub const MSG_KEXINIT: u64 = 20
+pub const MSG_NEWKEYS: u64 = 21
+pub const MSG_KEX_ECDH_INIT: u64 = 30
+pub const MSG_KEX_ECDH_REPLY: u64 = 31
+
+pub fn message_type(payload: Vec<u8>) -> Result<u64, str> {
+    if payload.is_empty() { return .Err("empty payload has no message type") }
+    .Ok(payload[0].to_u64())
+}
+
+// ---------- SSH_MSG_KEXINIT ----------
+
+pub struct KexInit {
+    pub cookie: Vec<u8>
+    pub kex_algorithms: Vec<str>
+    pub host_key_algorithms: Vec<str>
+    pub encryption_c2s: Vec<str>
+    pub encryption_s2c: Vec<str>
+    pub mac_c2s: Vec<str>
+    pub mac_s2c: Vec<str>
+    pub compression_c2s: Vec<str>
+    pub compression_s2c: Vec<str>
+    pub languages_c2s: Vec<str>
+    pub languages_s2c: Vec<str>
+    pub first_kex_packet_follows: bool
+}
+
+pub fn parse_kexinit(payload: Vec<u8>) -> Result<KexInit, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_KEXINIT { return .Err("payload is not SSH_MSG_KEXINIT") }
+    let cookie = match r.bytes(16) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let kex = match r.name_list() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let host_key = match r.name_list() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let enc_c2s = match r.name_list() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let enc_s2c = match r.name_list() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let mac_c2s = match r.name_list() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let mac_s2c = match r.name_list() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let comp_c2s = match r.name_list() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let comp_s2c = match r.name_list() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let lang_c2s = match r.name_list() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let lang_s2c = match r.name_list() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let follows = match r.boolean() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let reserved = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if reserved != 0 { return .Err("KEXINIT reserved field is not zero") }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if kex.is_empty() { return .Err("KEXINIT offers no key-exchange algorithms") }
+    if host_key.is_empty() { return .Err("KEXINIT offers no host-key algorithms") }
+    if enc_c2s.is_empty() || enc_s2c.is_empty() {
+        return .Err("KEXINIT offers no encryption algorithms")
+    }
+    if mac_c2s.is_empty() || mac_s2c.is_empty() {
+        return .Err("KEXINIT offers no MAC algorithms")
+    }
+    if comp_c2s.is_empty() || comp_s2c.is_empty() {
+        return .Err("KEXINIT offers no compression algorithms")
+    }
+    .Ok(KexInit {
+        cookie: cookie,
+        kex_algorithms: kex,
+        host_key_algorithms: host_key,
+        encryption_c2s: enc_c2s,
+        encryption_s2c: enc_s2c,
+        mac_c2s: mac_c2s,
+        mac_s2c: mac_s2c,
+        compression_c2s: comp_c2s,
+        compression_s2c: comp_s2c,
+        languages_c2s: lang_c2s,
+        languages_s2c: lang_s2c,
+        first_kex_packet_follows: follows,
+    })
+}
+
+pub fn build_kexinit(k: KexInit) -> Result<Vec<u8>, str> {
+    if k.cookie.len() != 16 { return .Err("KEXINIT cookie must be 16 bytes") }
+    let out = put_u8(Vec.new<u8>(), MSG_KEXINIT)
+    out = put_bytes(out, k.cookie)
+    let lists = [
+        k.kex_algorithms.clone(), k.host_key_algorithms.clone(),
+        k.encryption_c2s.clone(), k.encryption_s2c.clone(),
+        k.mac_c2s.clone(), k.mac_s2c.clone(),
+        k.compression_c2s.clone(), k.compression_s2c.clone(),
+        k.languages_c2s.clone(), k.languages_s2c.clone(),
+    ]
+    for list in lists {
+        out = match put_name_list(out, list) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    }
+    out = put_boolean(out, k.first_kex_packet_follows)
+    out = put_u32(out, 0)
+    .Ok(out)
+}
+
+// The algorithm profile this package targets (see DESIGN.md): modern,
+// universally offered by current servers, and with no weak fallback.
+// Strict-kex pseudo-algorithms are how a peer signals the Terrapin
+// countermeasure; they are not negotiated as key exchange themselves.
+pub fn default_kexinit(cookie: Vec<u8>) -> KexInit {
+    KexInit {
+        cookie: cookie.clone(),
+        kex_algorithms: [
+            "curve25519-sha256".clone(),
+            "kex-strict-c-v00@openssh.com".clone(),
+        ],
+        host_key_algorithms: ["ssh-ed25519".clone()],
+        encryption_c2s: ["chacha20-poly1305@openssh.com".clone()],
+        encryption_s2c: ["chacha20-poly1305@openssh.com".clone()],
+        mac_c2s: ["hmac-sha2-256".clone()],
+        mac_s2c: ["hmac-sha2-256".clone()],
+        compression_c2s: ["none".clone()],
+        compression_s2c: ["none".clone()],
+        languages_c2s: Vec.new<str>(),
+        languages_s2c: Vec.new<str>(),
+        first_kex_packet_follows: false,
+    }
+}
+
+pub fn offers_strict_kex(k: KexInit) -> bool {
+    name_list_contains(k.kex_algorithms, "kex-strict-c-v00@openssh.com")
+        || name_list_contains(k.kex_algorithms, "kex-strict-s-v00@openssh.com")
+}
+
+// ---------- negotiation (RFC 4253 section 7.1) ----------
+
+pub struct Negotiated {
+    pub kex: str
+    pub host_key: str
+    pub encryption_c2s: str
+    pub encryption_s2c: str
+    pub mac_c2s: str
+    pub mac_s2c: str
+    pub compression_c2s: str
+    pub compression_s2c: str
+    pub language_c2s: str
+    pub language_s2c: str
+}
+
+// The chosen algorithm in each category is the first algorithm on the
+// client's list that also appears on the server's list. Languages are
+// the one category allowed to negotiate to "none" (empty string).
+priv fn choose(client: Vec<str>, server: Vec<str>, category: str) -> Result<str, str> {
+    for name in client {
+        if name_list_contains(server, name) { return .Ok(name.clone()) }
+    }
+    .Err("no common algorithm for ${category}")
+}
+
+priv fn choose_language(client: Vec<str>, server: Vec<str>) -> str {
+    for name in client {
+        if name_list_contains(server, name) { return name.clone() }
+    }
+    "".clone()
+}
+
+pub fn negotiate(client: KexInit, server: KexInit) -> Result<Negotiated, str> {
+    // Strict-kex markers ride in the kex list but are never the
+    // negotiated key exchange; strip them before choosing.
+    let client_kex = Vec.new<str>()
+    for name in client.kex_algorithms {
+        if name != "kex-strict-c-v00@openssh.com"
+            && name != "kex-strict-s-v00@openssh.com" {
+            client_kex.push(name.clone())
+        }
+    }
+    let kex = match choose(client_kex, server.kex_algorithms, "key exchange") {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let host_key = match choose(client.host_key_algorithms, server.host_key_algorithms, "host key") {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let enc_c2s = match choose(client.encryption_c2s, server.encryption_c2s, "encryption client-to-server") {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let enc_s2c = match choose(client.encryption_s2c, server.encryption_s2c, "encryption server-to-client") {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let mac_c2s = match choose(client.mac_c2s, server.mac_c2s, "MAC client-to-server") {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let mac_s2c = match choose(client.mac_s2c, server.mac_s2c, "MAC server-to-client") {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let comp_c2s = match choose(client.compression_c2s, server.compression_c2s, "compression client-to-server") {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let comp_s2c = match choose(client.compression_s2c, server.compression_s2c, "compression server-to-client") {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    .Ok(Negotiated {
+        kex: kex,
+        host_key: host_key,
+        encryption_c2s: enc_c2s,
+        encryption_s2c: enc_s2c,
+        mac_c2s: mac_c2s,
+        mac_s2c: mac_s2c,
+        compression_c2s: comp_c2s,
+        compression_s2c: comp_s2c,
+        language_c2s: choose_language(client.languages_c2s, server.languages_c2s),
+        language_s2c: choose_language(client.languages_s2c, server.languages_s2c),
+    })
+}
+
+// ---------- curve25519 exchange messages (RFC 8731) ----------
+
+// SSH_MSG_KEX_ECDH_INIT: byte 30, string Q_C (32-byte ephemeral
+// public key). The scalar multiplication itself is a later stage;
+// this codec validates shape only.
+pub fn build_kex_ecdh_init(q_c: Vec<u8>) -> Result<Vec<u8>, str> {
+    if q_c.len() != 32 { return .Err("curve25519 public key must be 32 bytes") }
+    .Ok(put_string_bytes(put_u8(Vec.new<u8>(), MSG_KEX_ECDH_INIT), q_c))
+}
+
+pub fn parse_kex_ecdh_init(payload: Vec<u8>) -> Result<Vec<u8>, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_KEX_ECDH_INIT { return .Err("payload is not SSH_MSG_KEX_ECDH_INIT") }
+    let q_c = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if q_c.len() != 32 { return .Err("curve25519 public key must be 32 bytes") }
+    .Ok(q_c)
+}
+
+pub struct KexEcdhReply {
+    pub host_key_blob: Vec<u8>
+    pub q_s: Vec<u8>
+    pub signature_blob: Vec<u8>
+}
+
+// SSH_MSG_KEX_ECDH_REPLY: byte 31, string host key blob, string Q_S,
+// string signature blob. The blobs parse with parse_host_key and
+// parse_signature; the signature covers the exchange hash.
+pub fn build_kex_ecdh_reply(reply: KexEcdhReply) -> Result<Vec<u8>, str> {
+    if reply.q_s.len() != 32 { return .Err("curve25519 public key must be 32 bytes") }
+    if reply.host_key_blob.is_empty() { return .Err("host key blob is empty") }
+    if reply.signature_blob.is_empty() { return .Err("signature blob is empty") }
+    let out = put_u8(Vec.new<u8>(), MSG_KEX_ECDH_REPLY)
+    out = put_string_bytes(out, reply.host_key_blob)
+    out = put_string_bytes(out, reply.q_s)
+    out = put_string_bytes(out, reply.signature_blob)
+    .Ok(out)
+}
+
+pub fn parse_kex_ecdh_reply(payload: Vec<u8>) -> Result<KexEcdhReply, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_KEX_ECDH_REPLY { return .Err("payload is not SSH_MSG_KEX_ECDH_REPLY") }
+    let host_key_blob = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let q_s = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let signature_blob = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if host_key_blob.is_empty() { return .Err("host key blob is empty") }
+    if q_s.len() != 32 { return .Err("curve25519 public key must be 32 bytes") }
+    if signature_blob.is_empty() { return .Err("signature blob is empty") }
+    .Ok(KexEcdhReply {
+        host_key_blob: host_key_blob,
+        q_s: q_s,
+        signature_blob: signature_blob,
+    })
+}
+
+pub fn build_newkeys() -> Vec<u8> {
+    [21]
+}
+
+pub fn is_newkeys(payload: Vec<u8>) -> bool {
+    payload.len() == 1 && payload[0].to_u64() == MSG_NEWKEYS
+}
+
+// ---------- generic transport messages ----------
+
+pub struct Disconnect {
+    pub reason_code: u64
+    pub description: str
+    pub language: str
+}
+
+pub fn parse_disconnect(payload: Vec<u8>) -> Result<Disconnect, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_DISCONNECT { return .Err("payload is not SSH_MSG_DISCONNECT") }
+    let code = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let description = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let language = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    .Ok(Disconnect { reason_code: code, description: description, language: language })
+}
+
+pub fn build_disconnect(reason_code: u64, description: str) -> Vec<u8> {
+    let out = put_u8(Vec.new<u8>(), MSG_DISCONNECT)
+    out = put_u32(out, reason_code)
+    out = put_string_text(out, description)
+    out = put_string_text(out, "")
+    out
+}
+
+pub fn build_service_request(service: str) -> Vec<u8> {
+    put_string_text(put_u8(Vec.new<u8>(), MSG_SERVICE_REQUEST), service)
+}
+
+pub fn parse_service_accept(payload: Vec<u8>) -> Result<str, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_SERVICE_ACCEPT { return .Err("payload is not SSH_MSG_SERVICE_ACCEPT") }
+    let service = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    .Ok(service)
+}

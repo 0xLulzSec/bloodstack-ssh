@@ -1,0 +1,149 @@
+# bloodstack-ssh
+
+SSH protocol building blocks in **pure Blood Lang**: the version
+exchange, binary packet framing, key-exchange message codecs and
+algorithm negotiation, host-key and signature blob parsing, OpenSSH
+SHA256 fingerprints, and `known_hosts` / `authorized_keys` parsing
+with host-key verification.
+
+This is stage 1 of the route laid out in [DESIGN.md](DESIGN.md),
+which assesses the full protocol (RFC 4251–4254) layer by layer:
+what a modern connection negotiates, which primitives the Blood
+standard library already provides, and what later stages add
+(transport encryption, authentication, channels). The code here is
+the verified foundation those stages stand on. It opens no sockets,
+reads no files and handles no secret material — callers own I/O and
+supply exact wire bytes.
+
+## Install
+
+Vendor the package and add it as a path dependency in
+`package.blood`, or:
+
+```bash
+blood pkg add github:0xLulzSec/bloodstack-ssh@v0.1.0 --name bloodstack_ssh
+```
+
+## Quick start
+
+```blood
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Frame a KEXINIT payload as a binary packet and decode it back.
+    let cookie = match bloodstack_ssh.hex_decode(
+        "000102030405060708090a0b0c0d0e0f") {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    let client = bloodstack_ssh.default_kexinit(cookie)
+    let payload = match bloodstack_ssh.build_kexinit(client) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    let pad_len = bloodstack_ssh.padding_len_for(payload.len(), 8)
+    let padding = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= pad_len { break }
+        padding.push(0) // random bytes in a live connection
+        i = i + 1
+    }
+    let packet = match bloodstack_ssh.encode_packet(payload, padding) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    let decoded = bloodstack_ssh.try_decode_packet(packet)
+    std.sys.Stdio.write_out(
+        "packet ${packet.len()} bytes, state ${decoded.state}\n")?
+}
+```
+
+## What is implemented
+
+**Wire layer** (`wire.blood`)
+- Strict canonical base64 and hex codecs.
+- A bounds-checked `Reader` and append-style writers for the RFC 4251
+  types: `byte`, `boolean`, `uint32`, `string`, `mpint` (canonical
+  minimal two's complement, with `u64`/`i64` conversion) and
+  `name-list` (charset-validated).
+- Version exchange: parse and build `SSH-2.0-...` identification
+  lines, refusing SSH-1 and over-long or malformed lines.
+- Binary packet framing (RFC 4253 §6): encode with caller-supplied
+  padding, exact decode, and a streaming decoder that reports
+  need-more / ok / error and refuses out-of-bounds length headers
+  immediately instead of buffering towards them.
+
+**Key exchange** (`kex.blood`)
+- `SSH_MSG_KEXINIT` build/parse with all ten name-lists, the
+  `first_kex_packet_follows` flag and reserved-field checking.
+- Negotiation per RFC 4253 §7.1: first algorithm on the client's
+  list that the server also offers, per category, with strict-kex
+  markers recognised and never negotiated as key exchange.
+- A default client profile targeting modern servers:
+  `curve25519-sha256`, `ssh-ed25519` host keys,
+  `chacha20-poly1305@openssh.com`, `hmac-sha2-256`, no compression,
+  strict kex signalled. No weaker suites are offered.
+- curve25519 exchange message codecs (`SSH_MSG_KEX_ECDH_INIT` /
+  `REPLY`, RFC 8731), NEWKEYS, and the generic transport messages
+  (disconnect, service request/accept).
+
+**Keys and trust files** (`keys.blood`, `sha1.blood`)
+- Host-key blob parsing for `ssh-ed25519`, `sk-ssh-ed25519@openssh.com`,
+  `ssh-rsa` / `rsa-sha2-*` and `ecdsa-sha2-nistp256/384/521`, each
+  field-checked and required to end exactly; certificate blobs and
+  unrecognised algorithms stay opaque so they still fingerprint and
+  compare byte-for-byte.
+- Signature blob parsing (including the ECDSA `r`/`s` inner shape)
+  and Ed25519 signature verification over caller-supplied data.
+- OpenSSH SHA256 fingerprints (`SHA256:...`, padding stripped) and
+  fingerprint matching.
+- `known_hosts` parsing: plain hosts, comma lists, `*`/`?` wildcards,
+  `!` negation, `[host]:port`, hashed `|1|salt|hash` entries
+  (HMAC-SHA1, implemented in pure Blood for this one legacy format),
+  `@cert-authority` and `@revoked` markers, comments.
+- Host-key verification with explicit verdicts — `Match`,
+  `Mismatch` (key changed), `Unknown` (first contact), `Revoked`,
+  `CertAuthority` — where revocation wins over a plain match and a
+  plain pattern covers only port 22 while `[host]:port` covers only
+  that port.
+- `authorized_keys` parsing including the options field with quoted
+  strings kept intact and returned verbatim for the caller to
+  interpret.
+
+Every parser fails closed: truncated input, lengths beyond the
+remaining bytes, non-canonical base64 or mpints, a key blob whose
+embedded algorithm disagrees with the file's key-type field, and
+trailing bytes all return `.Err` with a reason.
+
+## Scope boundary
+
+This package is not yet an SSH client or server. The transport stage
+(X25519, ChaCha20-Poly1305, exchange hash, encrypted packet loop)
+and the authentication/channel stages are planned in
+[DESIGN.md](DESIGN.md) with their exit criteria. Until they land,
+treat this as the parsing, framing, negotiation and host-key
+verification layer — the parts that must be exactly right before any
+secret material exists.
+
+## Tests
+
+```bash
+blood test .
+```
+
+27 tests cover RFC 4251 mpint examples, RFC 3174 / RFC 2202 hash
+vectors, packet framing bytes and refusal cases, KEXINIT round-trip
+and negotiation preference, and trust-file behaviour against
+fixtures generated with OpenSSH tooling (fingerprints cross-checked
+against `ssh-keygen -lf`, port-matching rules against
+`ssh-keygen -F`).
+
+## Security posture
+
+Unaudited. No secret material is handled at this stage. SHA-1 appears
+only inside hashed `known_hosts` checking, where the input is a
+hostname; fingerprints and all future transcript hashing use SHA-256.
+Algorithms outside the implemented profile are refused by never
+being offered.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

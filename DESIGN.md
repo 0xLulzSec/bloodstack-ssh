@@ -1,0 +1,242 @@
+# Design: SSH in pure Blood
+
+Research notes and feasibility assessment for building SSH (RFC 4251–4254)
+support in pure Blood Lang, and the staging plan this package follows.
+This document records what the protocol demands at each layer, what the
+Blood standard library already provides, what would have to be written
+from scratch, and where the honest limits are. It is the map; the code
+in this package is stage 1 of the route below.
+
+## What SSH actually is
+
+SSH is four stacked protocols, and a usable client or server needs all
+of them working together over one TCP connection:
+
+1. **Transport layer** (RFC 4253) — version-string exchange, binary
+   packet framing, algorithm negotiation (`SSH_MSG_KEXINIT`), key
+   exchange, then encrypted + integrity-protected packets with
+   periodic rekeying.
+2. **User authentication** (RFC 4252) — publickey, password,
+   keyboard-interactive, hostbased; runs inside the encrypted
+   transport, bound to the session id from key exchange.
+3. **Connection protocol** (RFC 4254) — multiplexed channels over the
+   one connection: session channels (shell, exec, subsystem such as
+   SFTP), direct-tcpip (port forwarding), x11, agent forwarding, with
+   per-channel flow-control windows.
+4. **Key formats and trust files** — the wire encoding of public keys
+   and signatures (RFC 4253 §6.6, RFC 8709 for Ed25519), OpenSSH
+   private-key files, certificates (`*-cert-v01@openssh.com`), and the
+   `known_hosts` / `authorized_keys` file formats that anchor trust.
+
+Layers 2 and 3 are "just" message codecs plus state machines once
+layer 1 exists. Layer 1 is where the cryptography lives, and it is
+the feasibility question. Layer 4 is parsing and comparison, with no
+secret material involved on the verification side.
+
+## The cryptographic bill for a modern connection
+
+A connection to a current OpenSSH server negotiates roughly this set
+(preference order as OpenSSH ships it):
+
+| Slot | Modern choice | Primitive needed |
+| --- | --- | --- |
+| Key exchange | `curve25519-sha256` (also `sntrup761x25519-sha512`, `mlkem768x25519-sha256` on new builds) | X25519 scalar multiplication + SHA-256 (or SHA-512) exchange hash |
+| Host key | `ssh-ed25519` (also `rsa-sha2-512`, `ecdsa-sha2-nistp256`) | Ed25519 verify (or RSA / ECDSA verify) over the exchange hash |
+| Cipher | `chacha20-poly1305@openssh.com` (also `aes256-gcm@openssh.com`, `aes256-ctr`) | ChaCha20 stream + Poly1305 MAC, or AES + GHASH |
+| MAC | implicit with AEAD ciphers; otherwise `hmac-sha2-256` | HMAC-SHA-256 |
+| Key derivation | KDF over shared secret `K` and exchange hash `H` | SHA-256 |
+| Publickey auth | `ssh-ed25519` | Ed25519 sign over a session-bound blob |
+| Private key file | OpenSSH format, `bcrypt` KDF + `aes256-ctr` | bcrypt_pbkdf + AES |
+
+Post-quantum hybrid key exchange is now the default first choice in
+recent OpenSSH, but `curve25519-sha256` remains universally offered,
+so a client that speaks only that still connects everywhere. The same
+holds for `ssh-ed25519` host keys and `chacha20-poly1305@openssh.com`:
+all three are near-universal on servers from the last decade. A
+minimal modern profile is therefore:
+
+`curve25519-sha256` + `ssh-ed25519` + `chacha20-poly1305@openssh.com`
+(+ `none` compression, publickey auth with Ed25519).
+
+That profile is the target. Everything else (RSA, ECDSA, AES modes,
+diffie-hellman groups, password auth, certificates, agent protocol,
+SFTP) is compatibility breadth added later, in that order of value.
+
+## What the Blood standard library already provides
+
+Probed against toolchain 0.0.28, the relevant surface is:
+
+- `std.crypto.sha256`, `std.crypto.hmac_sha256` — exchange hash, KDF,
+  fingerprints, `hmac-sha2-256` MACs: covered.
+- `std.crypto.ed25519_public`, `ed25519_sign_bytes`,
+  `ed25519_verify_bytes` — `ssh-ed25519` host-key verification and
+  publickey authentication signing: covered.
+- `std.crypto.ct_eq` — constant-time comparison for MACs and key
+  blobs: covered.
+- `std.crypto.argon2id`, `std.hash.blake3` — not SSH primitives.
+- `std.sys.Random.bytes` — cookies, padding, ephemeral keys: covered.
+- `std.sys.Net` / `std.os` TCP — the socket itself: covered.
+- Base64 and hex encoders (`std.enc`) — key files and fingerprints:
+  covered (decoding is strict enough to warrant an in-package
+  canonical check, which stage 1 does).
+
+Not present in the standard library: X25519 (or any Diffie-Hellman),
+ChaCha20, Poly1305, AES, SHA-1, SHA-512, RSA, ECDSA, bcrypt. Each of
+those would be written in pure Blood or not offered.
+
+## Feasibility, primitive by primitive
+
+**SHA-1** (needed only for hashed `known_hosts` entries, HMAC-SHA1
+over the hostname) — small, well-specified, no secret input. Pure
+Blood implementation is straightforward and testable against RFC 3174
+vectors. Stage 1 includes it for exactly this one use. It must never
+be used for anything security-bearing beyond that legacy format.
+
+**X25519** — field arithmetic modulo 2^255−19 with a Montgomery
+ladder. Pure Blood can express this with 64-bit limbs (the classic
+10×26-bit or 5×51-bit radix layouts). The risks are not correctness
+— RFC 7748 test vectors settle that — but side channels: the ladder
+must be constant-time, which in a high-level language means no
+secret-dependent branches or memory access, and trusting the compiler
+not to reintroduce them. That is achievable to a reasonable standard
+(mask-based conditional swaps, fixed iteration count), with the
+honest caveat that it will not match an audited assembly
+implementation. Performance is a non-issue: one scalar multiplication
+per connection (plus rekeys).
+
+**ChaCha20-Poly1305** (the OpenSSH construction encrypts the packet
+length with a separate ChaCha20 stream) — ChaCha20 is adds, xors and
+rotations on 32-bit words: easy in pure Blood, naturally
+constant-time. Poly1305 needs 130-bit modular multiplication,
+expressed with 64-bit limbs (26-bit radix). Both are very doable and
+vector-testable (RFC 8439). This is the right first cipher: no
+tables, no AES S-box timing exposure.
+
+**AES-GCM / AES-CTR** — AES in pure software invites cache-timing
+attacks with table-based implementations; a bitsliced implementation
+avoids that but is a bigger lift. Deferred: ChaCha20-Poly1305 covers
+modern servers, so AES is compatibility breadth, not a blocker.
+
+**SHA-512** — needed for `curve25519-sha256`? No: that profile is
+SHA-256 throughout. SHA-512 would unlock `rsa-sha2-512`,
+`diffie-hellman-group18-sha512` and the PQ hybrids' hash. It is a
+mechanical port of the SHA-256 structure with 64-bit words; easy
+when wanted.
+
+**RSA verify / ECDSA verify** — RSA verification is a modular
+exponentiation with a small public exponent over 2048–4096-bit
+integers: needs a bignum, then it is easy and the operation is on
+public data. ECDSA P-256 verify needs elliptic-curve point arithmetic
+over a prime field, similar in spirit to X25519 but with more moving
+parts. Both matter only for servers whose host key is RSA/ECDSA;
+Ed25519 host keys are the modern default. Deferred behind the
+transport itself.
+
+**bcrypt_pbkdf + AES-CTR** for encrypted OpenSSH private keys — the
+heaviest lift on the list (Blowfish EksBlowfish key schedule). An
+unencrypted-key or agent-held-key story comes first; passphrase-
+protected key files are a later stage. Note the asymmetry: parsing
+the OpenSSH private-key *container* is easy; decrypting it is the
+work.
+
+**Certificates** (`ssh-ed25519-cert-v01@openssh.com` and friends) —
+parsing is layer-4 work (fields, principals, validity window,
+options); verification is Ed25519 over the cert body with the CA key
+from a `@cert-authority` known_hosts entry. Feasible once stage 1
+parsing exists; the policy questions (principal matching, critical
+options must be understood or the cert refused) are the real design
+work.
+
+## Protocol traps worth naming early
+
+- **Packet length is encrypted, payload is not framed in clear.**
+  With ChaCha20-Poly1305 the 4-byte length is encrypted under a
+  separate key stream, so the receiver decrypts the length first,
+  sanity-checks it against a maximum (OpenSSH uses 256 KiB), then
+  reads the rest. A decoder that trusts an unchecked length is a
+  memory-exhaustion hole; stage 1's framing enforces bounds before
+  any allocation sized by the peer.
+- **The exchange hash binds everything.** `H` covers both version
+  strings, both KEXINIT payloads, the host key blob, both ephemeral
+  public keys and the shared secret. Any byte-level deviation in
+  re-serialising those inputs (rather than hashing the exact wire
+  bytes) silently breaks host-key signature verification — or worse,
+  verifies against the wrong transcript. Stage 1 therefore keeps raw
+  payloads intact and parses without re-encoding.
+- **Negotiation is client-preference, first match wins** (RFC 4253
+  §7.1), per category, with the `first_kex_packet_follows` guess
+  mechanism that can require discarding a guessed packet. Getting
+  the choice rule backwards produces connections that work against
+  one server and fail against another.
+- **Strict key exchange** (`kex-strict-c-v00@openssh.com`, the
+  Terrapin countermeasure): sequence numbers reset after NEWKEYS and
+  unexpected messages during initial kex abort the connection. A new
+  implementation should implement strict kex from the start rather
+  than retrofit it; it is mostly discipline about message ordering,
+  which the state machine must have anyway.
+- **Rekeying** by time and by volume (OpenSSH defaults: 1 GiB / 1 h
+  class limits) must be part of the transport loop, not an
+  afterthought, or long-lived connections die against servers that
+  enforce it.
+- **Channel windows** are 32-bit and wrap-adjacent arithmetic bugs
+  stall transfers; flow control needs care but no cryptography.
+- **`known_hosts` matching is exact about ports**: a plain hostname
+  pattern matches only the default port, `[host]:port` matches only
+  that port (verified against `ssh-keygen -F`), hashed entries hash
+  the same string forms, and `@revoked` must win over a plain match
+  for the same key. Stage 1 implements and tests these rules.
+- **Fail closed on parse.** Every length prefix is checked against
+  the remaining input, name-lists are charset-validated, base64 must
+  be canonical, and a key blob whose embedded algorithm disagrees
+  with the file's key-type field is refused. SSH parsers have a long
+  CVE history; the defence is boring strictness.
+
+## Staging plan
+
+**Stage 1 — this package (pure parsing, framing, verification
+inputs).** Version-string parse/build; binary packet framing
+encode/decode with bounds; wire types (`string`, `mpint`,
+`name-list`, `boolean`, `uint32`); `SSH_MSG_KEXINIT` build/parse and
+RFC 4253 §7.1 negotiation; curve25519 key-exchange message codecs
+(`SSH_MSG_KEX_ECDH_INIT` / `REPLY`); host-key and signature blob
+parsing for Ed25519, RSA and ECDSA shapes; OpenSSH SHA256
+fingerprints; `known_hosts` parsing (plain, wildcard, negated,
+`[host]:port`, hashed, `@cert-authority`, `@revoked`) with host-key
+verification verdicts; `authorized_keys` parsing including the
+options field; SHA-1/HMAC-SHA1 solely for hashed host entries. No
+sockets, no secret material, no claim of a working client — these
+are the verified building blocks the transport will stand on, each
+pinned by tests against RFC examples and real OpenSSH-generated
+fixtures.
+
+**Stage 2 — transport.** X25519 and ChaCha20-Poly1305 in pure Blood
+with RFC 7748 / 8439 vectors, exchange-hash and KDF, NEWKEYS,
+strict-kex discipline, encrypted packet loop over `std.sys.Net`,
+rekeying. Exit criterion: complete a key exchange against a real
+OpenSSH server and verify its Ed25519 host key against a
+`known_hosts` file, then exchange encrypted `SSH_MSG_IGNORE` /
+service-request traffic.
+
+**Stage 3 — authentication and channels.** Publickey auth with an
+Ed25519 key (unencrypted OpenSSH private-key container parsing),
+session channel open, exec/shell, window management, exit-status.
+Exit criterion: run a remote command and stream its output.
+
+**Stage 4 — breadth.** Password/keyboard-interactive auth, SFTP
+subsystem, direct-tcpip forwarding, RSA/ECDSA host keys, SHA-512,
+certificates, encrypted private keys, agent protocol. Ordered by
+demand, each behind the same fail-closed parsing discipline.
+
+## Security posture
+
+- Unaudited. Stage 1 handles no secrets; later stages will, and the
+  constant-time caveats above apply in full.
+- Nothing in this package opens a socket or reads a file; callers own
+  I/O and supply exact wire bytes.
+- Verification verdicts are explicit values (`Match`, `Mismatch`,
+  `Unknown`, `Revoked`, `CertAuthority`), never booleans that could
+  collapse "unknown host" and "key changed" into one answer.
+- Algorithms outside the implemented profile are refused at
+  negotiation time by simply not being offered; there is no fallback
+  to weaker suites (`diffie-hellman-group1`, CBC ciphers, `ssh-rsa`
+  SHA-1 signatures) at any stage.

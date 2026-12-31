@@ -1,0 +1,666 @@
+namespace bloodstack_ssh
+
+// Wire layer: byte encodings, the RFC 4251 data types (byte, boolean,
+// uint32, string, mpint, name-list), the RFC 4253 version exchange and
+// binary packet framing.
+//
+// Everything here is a pure function over byte vectors. Decoding is
+// fail-closed: truncated input, out-of-range lengths, non-canonical
+// encodings and trailing bytes where a structure must end exactly all
+// return .Err with a reason instead of a partial value. Lengths read
+// from the peer are bounds-checked before they size anything.
+
+pub fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+pub fn str_of_bytes(bs: Vec<u8>) -> Result<str, str> {
+    let buf = std.bytes.Bytes.new()
+    for b in bs { buf.push_byte(b) }
+    let r = try buf.to_str()
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid utf-8"),
+    }
+}
+
+pub fn vec_of_32(a: [u8; 32]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in a { out.push(b) }
+    out
+}
+
+pub fn concat_bytes(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out = a.clone()
+    for x in b { out.push(x) }
+    out
+}
+
+pub fn bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+// ---------- base64 (RFC 4648, standard alphabet, padded) ----------
+
+const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn b64_encode(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= bs.len() { break }
+        let b0 = bs[i].to_u64()
+        let has1 = i + 1 < bs.len()
+        let has2 = i + 2 < bs.len()
+        let b1 = if has1 { bs[i + 1].to_u64() } else { 0 }
+        let b2 = if has2 { bs[i + 2].to_u64() } else { 0 }
+        buf.push_byte(B64.byte(b0 >> 2))
+        buf.push_byte(B64.byte(((b0 & 3) << 4) | (b1 >> 4)))
+        if has1 { buf.push_byte(B64.byte(((b1 & 15) << 2) | (b2 >> 6))) }
+        else { buf.push_byte(61) }
+        if has2 { buf.push_byte(B64.byte(b2 & 63)) }
+        else { buf.push_byte(61) }
+        i = i + 3
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn b64_val(b: u8) -> i64 {
+    if b >= 65 && b <= 90 { (b - 65).to_i64() }
+    else if b >= 97 && b <= 122 { (b - 71).to_i64() }
+    else if b >= 48 && b <= 57 { (b + 4).to_i64() }
+    else if b == 43 { 62 }
+    else if b == 47 { 63 }
+    else { -1 }
+}
+
+// Strict decoder: padded length must be a multiple of four, padding
+// only in the final two positions, and the encoding must be canonical
+// (re-encoding the result reproduces the input exactly, which also
+// rejects non-zero trailing bits).
+pub fn b64_decode(s: str) -> Result<Vec<u8>, str> {
+    if s.is_empty() { return .Ok(Vec.new<u8>()) }
+    if s.len() % 4 != 0 { return .Err("base64 length is not a multiple of four") }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let last = i + 4 == s.len()
+        let c0 = s.byte(i)
+        let c1 = s.byte(i + 1)
+        let c2 = s.byte(i + 2)
+        let c3 = s.byte(i + 3)
+        let v0 = b64_val(c0)
+        let v1 = b64_val(c1)
+        if v0 < 0 || v1 < 0 { return .Err("invalid base64 character") }
+        if c2 == 61 {
+            if !last || c3 != 61 { return .Err("misplaced base64 padding") }
+            out.push(((v0 << 2) | (v1 >> 4)).to_u8())
+        } else if c3 == 61 {
+            if !last { return .Err("misplaced base64 padding") }
+            let v2 = b64_val(c2)
+            if v2 < 0 { return .Err("invalid base64 character") }
+            out.push(((v0 << 2) | (v1 >> 4)).to_u8())
+            out.push((((v1 & 15) << 4) | (v2 >> 2)).to_u8())
+        } else {
+            let v2 = b64_val(c2)
+            let v3 = b64_val(c3)
+            if v2 < 0 || v3 < 0 { return .Err("invalid base64 character") }
+            out.push(((v0 << 2) | (v1 >> 4)).to_u8())
+            out.push((((v1 & 15) << 4) | (v2 >> 2)).to_u8())
+            out.push((((v2 & 3) << 6) | v3).to_u8())
+        }
+        i = i + 4
+    }
+    if b64_encode(out) != s { return .Err("non-canonical base64") }
+    .Ok(out)
+}
+
+// ---------- hex ----------
+
+const HEX: str = "0123456789abcdef"
+
+pub fn hex_encode(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for b in bs {
+        buf.push_byte(HEX.byte(b.to_u64() >> 4))
+        buf.push_byte(HEX.byte(b.to_u64() & 15))
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+pub fn hex_decode(s: str) -> Result<Vec<u8>, str> {
+    if s.len() % 2 != 0 { return .Err("hex length is odd") }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let hi = hex_val(s.byte(i))
+        let lo = hex_val(s.byte(i + 1))
+        if hi < 0 || lo < 0 { return .Err("invalid hex character") }
+        out.push((hi * 16 + lo).to_u8())
+        i = i + 2
+    }
+    .Ok(out)
+}
+
+// ---------- reader over a byte vector ----------
+
+pub struct Reader {
+    data: Vec<u8>
+    pos: u64
+}
+
+pub fn reader_new(data: Vec<u8>) -> Reader {
+    Reader { data: data.clone(), pos: 0 }
+}
+
+pub fn Reader.remaining(r: Reader) -> u64 {
+    r.data.len() - r.pos
+}
+
+pub fn Reader.position(r: Reader) -> u64 {
+    r.pos
+}
+
+pub fn Reader.u8(mut r: Reader) -> Result<u64, str> {
+    if r.remaining() < 1 { return .Err("truncated byte") }
+    let v = r.data[r.pos].to_u64()
+    r.pos = r.pos + 1
+    .Ok(v)
+}
+
+pub fn Reader.bytes(mut r: Reader, n: u64) -> Result<Vec<u8>, str> {
+    if n > r.remaining() { return .Err("truncated bytes") }
+    let out = r.data.slice(r.pos, r.pos + n)
+    r.pos = r.pos + n
+    .Ok(out)
+}
+
+pub fn Reader.u32(mut r: Reader) -> Result<u64, str> {
+    let b = match r.bytes(4) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(b[0].to_u64() * 16777216 + b[1].to_u64() * 65536
+        + b[2].to_u64() * 256 + b[3].to_u64())
+}
+
+pub fn Reader.boolean(mut r: Reader) -> Result<bool, str> {
+    let v = match r.u8() { .Ok(x) => x, .Err(e) => return .Err(e) }
+    // RFC 4251: 0 is FALSE, any non-zero value is TRUE.
+    .Ok(v != 0)
+}
+
+// SSH "string": uint32 length followed by that many bytes.
+pub fn Reader.string_bytes(mut r: Reader) -> Result<Vec<u8>, str> {
+    let n = match r.u32() { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if n > r.remaining() { return .Err("string length exceeds input") }
+    r.bytes(n)
+}
+
+pub fn Reader.string_text(mut r: Reader) -> Result<str, str> {
+    let raw = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    str_of_bytes(raw)
+}
+
+pub fn Reader.name_list(mut r: Reader) -> Result<Vec<str>, str> {
+    let raw = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    parse_name_list(raw)
+}
+
+// SSH "mpint": a string holding a minimal two's-complement integer.
+pub fn Reader.mpint_raw(mut r: Reader) -> Result<Vec<u8>, str> {
+    let raw = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match mpint_validate(raw) {
+        .Ok(_) => .Ok(raw),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn Reader.expect_end(r: Reader) -> Result<u64, str> {
+    if r.pos != r.data.len() { return .Err("trailing bytes") }
+    .Ok(r.pos)
+}
+
+// ---------- writers (append style: out = put_u32(out, v)) ----------
+
+pub fn put_u8(out: Vec<u8>, v: u64) -> Vec<u8> {
+    let next = out.clone()
+    next.push((v & 255).to_u8())
+    next
+}
+
+pub fn put_u32(out: Vec<u8>, v: u64) -> Vec<u8> {
+    let next = out.clone()
+    next.push(((v >> 24) & 255).to_u8())
+    next.push(((v >> 16) & 255).to_u8())
+    next.push(((v >> 8) & 255).to_u8())
+    next.push((v & 255).to_u8())
+    next
+}
+
+pub fn put_boolean(out: Vec<u8>, v: bool) -> Vec<u8> {
+    put_u8(out, if v { 1 } else { 0 })
+}
+
+pub fn put_bytes(out: Vec<u8>, bs: Vec<u8>) -> Vec<u8> {
+    concat_bytes(out, bs)
+}
+
+pub fn put_string_bytes(out: Vec<u8>, bs: Vec<u8>) -> Vec<u8> {
+    put_bytes(put_u32(out, bs.len()), bs)
+}
+
+pub fn put_string_text(out: Vec<u8>, s: str) -> Vec<u8> {
+    put_string_bytes(out, bytes_of(s))
+}
+
+pub fn put_name_list(out: Vec<u8>, names: Vec<str>) -> Result<Vec<u8>, str> {
+    let joined = match join_name_list(names) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(put_string_text(out, joined))
+}
+
+pub fn put_mpint_raw(out: Vec<u8>, raw: Vec<u8>) -> Result<Vec<u8>, str> {
+    match mpint_validate(raw) {
+        .Ok(_) => .Ok(put_string_bytes(out, raw)),
+        .Err(e) => .Err(e),
+    }
+}
+
+// ---------- name-list (RFC 4251 section 5) ----------
+
+priv fn valid_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        // Printable ASCII except comma; space is not allowed in a name.
+        if b < 33 || b > 126 || b == 44 { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn parse_name_list(s: str) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    if s.is_empty() { return .Ok(out) }
+    for name in s.split(",") {
+        if !valid_name(name) { return .Err("invalid name in name-list") }
+        out.push(name.clone())
+    }
+    .Ok(out)
+}
+
+pub fn join_name_list(names: Vec<str>) -> Result<str, str> {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= names.len() { break }
+        if !valid_name(names[i]) { return .Err("invalid name in name-list") }
+        if i > 0 { buf.push_byte(44) }
+        buf.push_str(names[i])
+        i = i + 1
+    }
+    .Ok(buf.to_str() ?? "")
+}
+
+pub fn name_list_contains(names: Vec<str>, want: str) -> bool {
+    for name in names {
+        if name == want { return true }
+    }
+    false
+}
+
+// ---------- mpint (RFC 4251 section 5) ----------
+
+// Canonical form: minimal two's complement. Zero is the empty string.
+// A leading 0x00 is present only when the next byte has its high bit
+// set; a leading 0xff only when the next byte has its high bit clear.
+pub fn mpint_validate(raw: Vec<u8>) -> Result<u64, str> {
+    if raw.len() >= 2 {
+        if raw[0] == 0 && raw[1] < 128 {
+            return .Err("mpint has a redundant leading zero")
+        }
+        if raw[0] == 255 && raw[1] >= 128 {
+            return .Err("mpint has a redundant leading 0xff")
+        }
+    }
+    .Ok(raw.len())
+}
+
+pub fn mpint_encode_u64(v: u64) -> Vec<u8> {
+    if v == 0 { return Vec.new<u8>() }
+    let tmp = Vec.new<u8>()
+    let rest = v
+    loop {
+        if rest == 0 { break }
+        tmp.push((rest & 255).to_u8())
+        rest = rest >> 8
+    }
+    let out = Vec.new<u8>()
+    if tmp[tmp.len() - 1] >= 128 { out.push(0) }
+    let i = tmp.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        out.push(tmp[i])
+    }
+    out
+}
+
+pub fn mpint_encode_i64(v: i64) -> Vec<u8> {
+    if v >= 0 { return mpint_encode_u64(v.to_u64()) }
+    // Magnitude of the negative value, then two's complement over the
+    // smallest width that keeps the sign bit set: mag <= 2^(8*width-1).
+    let mag = if v == 0 - 9223372036854775807 - 1 {
+        9223372036854775808
+    } else {
+        (0 - v).to_u64()
+    }
+    let width: u64 = 1
+    loop {
+        let limit = if width >= 8 { 9223372036854775808 } else { 1 << (width * 8 - 1) }
+        if mag <= limit { break }
+        width = width + 1
+    }
+    // Bytes of (2^(8*width) - mag) by byte-wise subtraction from zero,
+    // which stays in range even at width 8.
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= width { break }
+        out.push(0)
+        i = i + 1
+    }
+    let borrow: u64 = 0
+    let j = width
+    loop {
+        if j == 0 { break }
+        j = j - 1
+        let shift = (width - 1 - j) * 8
+        let mag_byte = if shift >= 64 { 0 } else { (mag >> shift) & 255 }
+        let sub = mag_byte + borrow
+        if sub == 0 {
+            out[j] = 0
+            borrow = 0
+        } else {
+            out[j] = (256 - sub).to_u8()
+            borrow = 1
+        }
+    }
+    // Trim a redundant leading 0xff if the width overshot (mag exactly
+    // at the limit keeps the sign bit in the next byte).
+    if out.len() >= 2 && out[0] == 255 && out[1] >= 128 {
+        return out.slice(1, out.len())
+    }
+    out
+}
+
+pub fn mpint_decode_u64(raw: Vec<u8>) -> Result<u64, str> {
+    match mpint_validate(raw) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if raw.is_empty() { return .Ok(0) }
+    if raw[0] >= 128 { return .Err("mpint is negative") }
+    let start: u64 = if raw[0] == 0 { 1 } else { 0 }
+    if raw.len() - start > 8 { return .Err("mpint exceeds u64") }
+    let v: u64 = 0
+    let i = start
+    loop {
+        if i >= raw.len() { break }
+        v = (v << 8) | raw[i].to_u64()
+        i = i + 1
+    }
+    .Ok(v)
+}
+
+pub fn mpint_decode_i64(raw: Vec<u8>) -> Result<i64, str> {
+    match mpint_validate(raw) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if raw.is_empty() { return .Ok(0) }
+    if raw[0] < 128 {
+        let v = match mpint_decode_u64(raw) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        if v > 9223372036854775807 { return .Err("mpint exceeds i64") }
+        return .Ok(v.to_i64())
+    }
+    if raw.len() > 8 { return .Err("mpint exceeds i64") }
+    // Magnitude by two's-complement negation, byte by byte.
+    let mag: u64 = 0
+    let carry: u64 = 1
+    let i = raw.len()
+    let place: u64 = 1
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        let neg_byte = ((255 - raw[i].to_u64()) + carry) & 255
+        carry = if raw[i] == 0 && carry == 1 { 1 } else { 0 }
+        mag = mag + neg_byte * place
+        if place < 72057594037927936 { place = place * 256 }
+    }
+    if mag > 9223372036854775808 { return .Err("mpint exceeds i64") }
+    if mag == 9223372036854775808 { return .Ok(0 - 9223372036854775807 - 1) }
+    .Ok(0 - mag.to_i64())
+}
+
+// ---------- version exchange (RFC 4253 section 4.2) ----------
+
+pub struct Version {
+    pub protocol: str
+    pub software: str
+    pub comment: str
+}
+
+priv fn valid_software(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 33 || b > 126 || b == 45 && i == 0 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Parses one identification line, with or without the trailing CRLF.
+// Only protocol 2.0 (and the 1.99 compatibility marker, which means
+// "2.0 capable") are accepted; anything else is refused so a caller
+// cannot drift into speaking SSH-1.
+pub fn parse_version_line(line: str) -> Result<Version, str> {
+    let s = line.clone()
+    if s.ends_with("\n") { s = s[0..s.len() - 1].clone() }
+    if s.ends_with("\r") { s = s[0..s.len() - 1].clone() }
+    if s.len() > 255 { return .Err("version line exceeds 255 characters") }
+    if !s.starts_with("SSH-") { return .Err("version line does not start with SSH-") }
+    let rest = s[4..s.len()].clone()
+    let dash = rest.contains("-")
+    if !dash { return .Err("version line has no software field") }
+    // Split at the first '-' after the protocol version.
+    let i: u64 = 0
+    let split: u64 = 0
+    loop {
+        if i >= rest.len() { break }
+        if rest.byte(i) == 45 { split = i; break }
+        i = i + 1
+    }
+    let protocol = rest[0..split].clone()
+    if protocol != "2.0" && protocol != "1.99" {
+        return .Err("unsupported SSH protocol version")
+    }
+    let tail = rest[split + 1..rest.len()].clone()
+    let software = tail.clone()
+    let comment = "".clone()
+    let j: u64 = 0
+    loop {
+        if j >= tail.len() { break }
+        if tail.byte(j) == 32 {
+            software = tail[0..j].clone()
+            comment = tail[j + 1..tail.len()].clone()
+            break
+        }
+        j = j + 1
+    }
+    if !valid_software(software) { return .Err("invalid software version field") }
+    let k: u64 = 0
+    loop {
+        if k >= comment.len() { break }
+        let b = comment.byte(k)
+        if b < 32 || b > 126 { return .Err("invalid character in version comment") }
+        k = k + 1
+    }
+    .Ok(Version { protocol: protocol, software: software, comment: comment })
+}
+
+pub fn build_version_line(software: str, comment: str) -> Result<str, str> {
+    if !valid_software(software) { return .Err("invalid software version field") }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("SSH-2.0-")
+    buf.push_str(software)
+    if !comment.is_empty() {
+        let k: u64 = 0
+        loop {
+            if k >= comment.len() { break }
+            let b = comment.byte(k)
+            if b < 32 || b > 126 { return .Err("invalid character in version comment") }
+            k = k + 1
+        }
+        buf.push_byte(32)
+        buf.push_str(comment)
+    }
+    buf.push_str("\r\n")
+    let line = buf.to_str() ?? ""
+    if line.len() > 255 { return .Err("version line exceeds 255 characters") }
+    .Ok(line)
+}
+
+// ---------- binary packet protocol (RFC 4253 section 6) ----------
+//
+//   uint32  packet_length   (everything after this field)
+//   byte    padding_length
+//   byte[]  payload         (packet_length - padding_length - 1 bytes)
+//   byte[]  padding         (padding_length bytes, at least 4)
+//
+// The total packet size is a multiple of the cipher block size or 8,
+// whichever is larger. Padding must be random bytes in a live
+// connection; the encoder takes the padding from the caller so tests
+// stay deterministic and the caller owns the randomness source.
+
+pub const MAX_PACKET_LENGTH: u64 = 262144
+pub const MIN_PADDING: u64 = 4
+
+pub fn padding_len_for(payload_len: u64, block_size: u64) -> u64 {
+    let block = if block_size < 8 { 8 } else { block_size }
+    let total = 4 + 1 + payload_len
+    let pad = block - (total % block)
+    if pad < MIN_PADDING { pad + block } else { pad }
+}
+
+pub fn encode_packet(payload: Vec<u8>, padding: Vec<u8>) -> Result<Vec<u8>, str> {
+    if payload.is_empty() { return .Err("packet payload is empty") }
+    if padding.len() < MIN_PADDING { return .Err("packet padding is shorter than 4 bytes") }
+    if padding.len() > 255 { return .Err("packet padding exceeds 255 bytes") }
+    let packet_length = 1 + payload.len() + padding.len()
+    if packet_length > MAX_PACKET_LENGTH { return .Err("packet exceeds maximum length") }
+    if (4 + packet_length) % 8 != 0 {
+        return .Err("packet size is not a multiple of 8")
+    }
+    let out = put_u32(Vec.new<u8>(), packet_length)
+    out = put_u8(out, padding.len())
+    out = put_bytes(out, payload)
+    out = put_bytes(out, padding)
+    .Ok(out)
+}
+
+pub struct Packet {
+    pub payload: Vec<u8>
+    pub padding_len: u64
+}
+
+pub const DECODE_NEED_MORE: u64 = 0
+pub const DECODE_OK: u64 = 1
+pub const DECODE_ERROR: u64 = 2
+
+pub struct PacketDecode {
+    pub state: u64
+    pub payload: Vec<u8>
+    pub padding_len: u64
+    pub consumed: u64
+    pub error: str
+}
+
+priv fn decode_error(msg: str) -> PacketDecode {
+    PacketDecode {
+        state: DECODE_ERROR,
+        payload: Vec.new<u8>(),
+        padding_len: 0,
+        consumed: 0,
+        error: msg.clone(),
+    }
+}
+
+// Streaming decode: feed whatever bytes have arrived. NEED_MORE means
+// wait for more input; ERROR means the peer sent something invalid
+// (including a length header that is out of bounds, which is refused
+// immediately rather than buffered towards). On OK, `consumed` is the
+// number of input bytes the packet occupied.
+pub fn try_decode_packet(data: Vec<u8>) -> PacketDecode {
+    if data.len() < 4 {
+        return PacketDecode {
+            state: DECODE_NEED_MORE,
+            payload: Vec.new<u8>(),
+            padding_len: 0,
+            consumed: 0,
+            error: "".clone(),
+        }
+    }
+    let packet_length = data[0].to_u64() * 16777216 + data[1].to_u64() * 65536
+        + data[2].to_u64() * 256 + data[3].to_u64()
+    // Smallest legal packet: padding_length byte + 1 payload + 4 padding.
+    if packet_length < 6 { return decode_error("packet_length is too small") }
+    if packet_length > MAX_PACKET_LENGTH {
+        return decode_error("packet_length exceeds maximum")
+    }
+    if data.len() < 4 + packet_length {
+        return PacketDecode {
+            state: DECODE_NEED_MORE,
+            payload: Vec.new<u8>(),
+            padding_len: 0,
+            consumed: 0,
+            error: "".clone(),
+        }
+    }
+    let padding_len = data[4].to_u64()
+    if padding_len < MIN_PADDING {
+        return decode_error("padding_length is smaller than 4")
+    }
+    if padding_len + 2 > packet_length {
+        return decode_error("padding_length leaves no payload")
+    }
+    let payload_len = packet_length - 1 - padding_len
+    let payload = data.slice(5, 5 + payload_len)
+    PacketDecode {
+        state: DECODE_OK,
+        payload: payload,
+        padding_len: padding_len,
+        consumed: 4 + packet_length,
+        error: "".clone(),
+    }
+}
+
+// Exact decode: the input must be precisely one packet.
+pub fn decode_packet(data: Vec<u8>) -> Result<Packet, str> {
+    let d = try_decode_packet(data)
+    if d.state == DECODE_NEED_MORE { return .Err("truncated packet") }
+    if d.state == DECODE_ERROR { return .Err(d.error) }
+    if d.consumed != data.len() { return .Err("trailing bytes after packet") }
+    .Ok(Packet { payload: d.payload, padding_len: d.padding_len })
+}

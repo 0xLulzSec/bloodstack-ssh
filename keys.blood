@@ -1,0 +1,621 @@
+namespace bloodstack_ssh
+
+// Key blobs, fingerprints, and the trust files: known_hosts and
+// authorized_keys.
+//
+// A key blob is the RFC 4253 section 6.6 encoding: a string naming
+// the algorithm, then algorithm-specific fields. Ed25519, RSA, ECDSA
+// and security-key Ed25519 blobs are parsed field by field and must
+// end exactly; certificate blobs and unrecognised algorithms are kept
+// opaque (their bytes still fingerprint and compare correctly), with
+// certificate field parsing left to a later stage.
+//
+// Trust-file parsing is strict: base64 must be canonical, and the
+// algorithm embedded in the blob must equal the key-type field in
+// the file, so a line cannot claim one type while carrying another.
+
+pub struct HostKey {
+    pub algorithm: str
+    pub blob: Vec<u8>
+    pub ed25519_key: Vec<u8>
+    pub rsa_e: Vec<u8>
+    pub rsa_n: Vec<u8>
+    pub ecdsa_curve: str
+    pub ecdsa_point: Vec<u8>
+    pub application: str
+}
+
+priv fn empty_host_key(algorithm: str, blob: Vec<u8>) -> HostKey {
+    HostKey {
+        algorithm: algorithm.clone(),
+        blob: blob.clone(),
+        ed25519_key: Vec.new<u8>(),
+        rsa_e: Vec.new<u8>(),
+        rsa_n: Vec.new<u8>(),
+        ecdsa_curve: "".clone(),
+        ecdsa_point: Vec.new<u8>(),
+        application: "".clone(),
+    }
+}
+
+pub fn is_certificate_algorithm(algorithm: str) -> bool {
+    algorithm.contains("-cert-v01@openssh.com")
+}
+
+pub fn is_key_type(s: str) -> bool {
+    s.starts_with("ssh-") || s.starts_with("ecdsa-")
+        || s.starts_with("sk-") || s.starts_with("rsa-sha2-")
+}
+
+pub fn parse_host_key(blob: Vec<u8>) -> Result<HostKey, str> {
+    let r = reader_new(blob)
+    let algorithm = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if !valid_name(algorithm) { return .Err("invalid key algorithm name") }
+    let key = empty_host_key(algorithm, blob)
+    if is_certificate_algorithm(algorithm) {
+        // Opaque at this stage: fingerprint and byte comparison work,
+        // field-level certificate validation comes later.
+        return .Ok(key)
+    }
+    if algorithm == "ssh-ed25519" {
+        let raw = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        if raw.len() != 32 { return .Err("ssh-ed25519 key must be 32 bytes") }
+        key.ed25519_key = raw
+        return .Ok(key)
+    }
+    if algorithm == "sk-ssh-ed25519@openssh.com" {
+        let raw = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let application = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        if raw.len() != 32 { return .Err("sk-ssh-ed25519 key must be 32 bytes") }
+        key.ed25519_key = raw
+        key.application = application
+        return .Ok(key)
+    }
+    if algorithm == "ssh-rsa" || algorithm == "rsa-sha2-256"
+        || algorithm == "rsa-sha2-512" {
+        let e = match r.mpint_raw() { .Ok(v) => v, .Err(x) => return .Err(x) }
+        let n = match r.mpint_raw() { .Ok(v) => v, .Err(x) => return .Err(x) }
+        match r.expect_end() { .Ok(_) => {}, .Err(x) => return .Err(x) }
+        if e.is_empty() || n.is_empty() { return .Err("RSA key has a zero component") }
+        if e[e.len() - 1] % 2 == 0 { return .Err("RSA public exponent is even") }
+        key.rsa_e = e
+        key.rsa_n = n
+        return .Ok(key)
+    }
+    if algorithm.starts_with("ecdsa-sha2-") {
+        let curve = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let point = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        let want_curve = algorithm[11..algorithm.len()].clone()
+        if curve != want_curve {
+            return .Err("ECDSA curve field disagrees with algorithm name")
+        }
+        let want_len: u64 = 0
+        if curve == "nistp256" { want_len = 65 }
+        else if curve == "nistp384" { want_len = 97 }
+        else if curve == "nistp521" { want_len = 133 }
+        else { return .Err("unsupported ECDSA curve") }
+        if point.len() != want_len || point[0] != 4 {
+            return .Err("ECDSA point is not an uncompressed curve point")
+        }
+        key.ecdsa_curve = curve
+        key.ecdsa_point = point
+        return .Ok(key)
+    }
+    // Unrecognised algorithm: keep the blob opaque so fingerprints
+    // and known_hosts comparison still work for future key types.
+    .Ok(key)
+}
+
+pub fn build_host_key_ed25519(key: Vec<u8>) -> Result<Vec<u8>, str> {
+    if key.len() != 32 { return .Err("ssh-ed25519 key must be 32 bytes") }
+    let out = put_string_text(Vec.new<u8>(), "ssh-ed25519")
+    .Ok(put_string_bytes(out, key))
+}
+
+pub fn build_host_key_rsa(e_raw: Vec<u8>, n_raw: Vec<u8>) -> Result<Vec<u8>, str> {
+    let out = put_string_text(Vec.new<u8>(), "ssh-rsa")
+    out = match put_mpint_raw(out, e_raw) { .Ok(v) => v, .Err(x) => return .Err(x) }
+    out = match put_mpint_raw(out, n_raw) { .Ok(v) => v, .Err(x) => return .Err(x) }
+    .Ok(out)
+}
+
+pub fn build_host_key_ecdsa(curve: str, point: Vec<u8>) -> Result<Vec<u8>, str> {
+    let out = put_string_text(Vec.new<u8>(), "ecdsa-sha2-${curve}")
+    out = put_string_text(out, curve)
+    out = put_string_bytes(out, point)
+    // Round-trip through the parser so a malformed point or curve is
+    // refused at build time, not discovered by the peer.
+    match parse_host_key(out) {
+        .Ok(_) => .Ok(out),
+        .Err(e) => .Err(e),
+    }
+}
+
+// ---------- signature blobs ----------
+
+pub struct Signature {
+    pub algorithm: str
+    pub blob: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+pub fn parse_signature(blob: Vec<u8>) -> Result<Signature, str> {
+    let r = reader_new(blob)
+    let algorithm = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if !valid_name(algorithm) { return .Err("invalid signature algorithm name") }
+    let signature = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if signature.is_empty() { return .Err("signature is empty") }
+    if algorithm == "ssh-ed25519" && signature.len() != 64 {
+        return .Err("ssh-ed25519 signature must be 64 bytes")
+    }
+    if algorithm.starts_with("ecdsa-sha2-") {
+        // The signature string itself holds mpint r and mpint s.
+        let inner = reader_new(signature)
+        let rv = match inner.mpint_raw() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let sv = match inner.mpint_raw() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match inner.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        if rv.is_empty() || sv.is_empty() {
+            return .Err("ECDSA signature component is zero")
+        }
+    }
+    .Ok(Signature { algorithm: algorithm, blob: blob.clone(), signature: signature })
+}
+
+pub fn build_signature(algorithm: str, signature: Vec<u8>) -> Result<Vec<u8>, str> {
+    let out = put_string_text(Vec.new<u8>(), algorithm)
+    let blob = put_string_bytes(out, signature)
+    match parse_signature(blob) {
+        .Ok(_) => .Ok(blob),
+        .Err(e) => .Err(e),
+    }
+}
+
+// Verify an ssh-ed25519 signature blob over data with a parsed host
+// key. This is the check a client runs on the exchange hash; the
+// hash construction itself belongs to the transport stage.
+pub fn verify_ed25519_signature(key: HostKey, sig: Signature, data: Vec<u8>) -> bool {
+    if key.algorithm != "ssh-ed25519" || sig.algorithm != "ssh-ed25519" {
+        return false
+    }
+    if key.ed25519_key.len() != 32 || sig.signature.len() != 64 {
+        return false
+    }
+    let raw: [u8; 32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        raw[i] = key.ed25519_key[i]
+        i = i + 1
+    }
+    std.crypto.ed25519_verify_bytes(raw, data, sig.signature) is .Valid
+}
+
+// ---------- fingerprints ----------
+
+// OpenSSH display form: "SHA256:" plus base64 of the SHA-256 of the
+// key blob, padding stripped.
+pub fn fingerprint_sha256(blob: Vec<u8>) -> str {
+    let digest = vec_of_32(std.crypto.sha256(blob))
+    let encoded = b64_encode(digest)
+    let trimmed = encoded.clone()
+    loop {
+        if !trimmed.ends_with("=") { break }
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    "SHA256:${trimmed}"
+}
+
+pub fn fingerprint_matches(blob: Vec<u8>, expected: str) -> bool {
+    let want = expected.trim()
+    if !want.starts_with("SHA256:") { return false }
+    bytes_equal(bytes_of(fingerprint_sha256(blob)), bytes_of(want))
+}
+
+// ---------- trust-file field splitting ----------
+
+// Splits a line on spaces and tabs, keeping double-quoted stretches
+// (as used in authorized_keys options such as command="...") inside
+// one field, quotes included. An unterminated quote is an error.
+pub fn split_fields(line: str) -> Result<Vec<str>, str> {
+    let fields = Vec.new<str>()
+    let buf = std.bytes.Bytes.new()
+    let in_field = false
+    let in_quotes = false
+    let i: u64 = 0
+    loop {
+        if i >= line.len() { break }
+        let b = line.byte(i)
+        if in_quotes {
+            buf.push_byte(b)
+            if b == 92 && i + 1 < line.len() {
+                buf.push_byte(line.byte(i + 1))
+                i = i + 1
+            } else if b == 34 {
+                in_quotes = false
+            }
+        } else if b == 34 {
+            buf.push_byte(b)
+            in_field = true
+            in_quotes = true
+        } else if b == 32 || b == 9 {
+            if in_field {
+                fields.push(buf.to_str() ?? "")
+                buf = std.bytes.Bytes.new()
+                in_field = false
+            }
+        } else {
+            buf.push_byte(b)
+            in_field = true
+        }
+        i = i + 1
+    }
+    if in_quotes { return .Err("unterminated quote in line") }
+    if in_field { fields.push(buf.to_str() ?? "") }
+    .Ok(fields)
+}
+
+priv fn join_fields(fields: Vec<str>, start: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i = start
+    loop {
+        if i >= fields.len() { break }
+        if i > start { buf.push_byte(32) }
+        buf.push_str(fields[i])
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn check_blob_type(key_type: str, blob: Vec<u8>) -> Result<HostKey, str> {
+    let key = match parse_host_key(blob) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if key.algorithm != key_type {
+        return .Err("key blob algorithm disagrees with key-type field")
+    }
+    .Ok(key)
+}
+
+// ---------- known_hosts ----------
+
+pub struct KnownHost {
+    pub marker: str
+    pub patterns: Vec<str>
+    pub hashed: bool
+    pub salt: Vec<u8>
+    pub hash: Vec<u8>
+    pub key_type: str
+    pub key_blob: Vec<u8>
+    pub comment: str
+}
+
+priv fn valid_host_pattern(pattern: str) -> bool {
+    let p = pattern.clone()
+    if p.starts_with("!") { p = p[1..p.len()].clone() }
+    if p.is_empty() { return false }
+    if p.starts_with("[") {
+        // [host]:port form.
+        let close: u64 = 0
+        let found = false
+        let i: u64 = 1
+        loop {
+            if i >= p.len() { break }
+            if p.byte(i) == 93 { close = i; found = true; break }
+            i = i + 1
+        }
+        if !found || close < 2 { return false }
+        if close + 2 >= p.len() || p.byte(close + 1) != 58 { return false }
+        let port_text = p[close + 2..p.len()].clone()
+        let j: u64 = 0
+        loop {
+            if j >= port_text.len() { break }
+            let b = port_text.byte(j)
+            if b < 48 || b > 57 { return false }
+            j = j + 1
+        }
+        return true
+    }
+    let k: u64 = 0
+    loop {
+        if k >= p.len() { break }
+        let b = p.byte(k)
+        if b < 33 || b > 126 || b == 44 { return false }
+        k = k + 1
+    }
+    true
+}
+
+pub fn parse_known_hosts_line(line: str) -> Result<KnownHost, str> {
+    let fields = match split_fields(line.trim()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let idx: u64 = 0
+    let marker = "".clone()
+    if fields.len() > 0 && fields[0].starts_with("@") {
+        if fields[0] != "@cert-authority" && fields[0] != "@revoked" {
+            return .Err("unknown known_hosts marker")
+        }
+        marker = fields[0].clone()
+        idx = 1
+    }
+    if fields.len() < idx + 3 { return .Err("known_hosts line has too few fields") }
+    let hosts = fields[idx].clone()
+    let key_type = fields[idx + 1].clone()
+    if !is_key_type(key_type) { return .Err("known_hosts key type is not recognised") }
+    let blob = match b64_decode(fields[idx + 2]) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match check_blob_type(key_type, blob) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let entry = KnownHost {
+        marker: marker,
+        patterns: Vec.new<str>(),
+        hashed: false,
+        salt: Vec.new<u8>(),
+        hash: Vec.new<u8>(),
+        key_type: key_type,
+        key_blob: blob,
+        comment: join_fields(fields, idx + 3),
+    }
+    if hosts.starts_with("|") {
+        let parts = hosts.split("|")
+        if parts.len() != 4 || !parts[0].is_empty() || parts[1] != "1" {
+            return .Err("malformed hashed known_hosts entry")
+        }
+        let salt = match b64_decode(parts[2]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let hash = match b64_decode(parts[3]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if salt.len() < 8 || salt.len() > 64 {
+            return .Err("hashed known_hosts salt has an implausible length")
+        }
+        if hash.len() != 20 { return .Err("hashed known_hosts hash must be 20 bytes") }
+        entry.hashed = true
+        entry.salt = salt
+        entry.hash = hash
+        return .Ok(entry)
+    }
+    for pattern in hosts.split(",") {
+        if !valid_host_pattern(pattern) {
+            return .Err("invalid host pattern in known_hosts line")
+        }
+        entry.patterns.push(pattern.clone())
+    }
+    if entry.patterns.is_empty() { return .Err("known_hosts line has no host patterns") }
+    .Ok(entry)
+}
+
+pub fn parse_known_hosts(text: str) -> Result<Vec<KnownHost>, str> {
+    let entries = Vec.new<KnownHost>()
+    let line_no: u64 = 0
+    for line in text.split("\n") {
+        line_no = line_no + 1
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let entry = match parse_known_hosts_line(trimmed) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("known_hosts line ${line_no}: ${e}"),
+        }
+        entries.push(entry)
+    }
+    .Ok(entries)
+}
+
+// Glob match with '*' (any run) and '?' (one character), ASCII
+// case-insensitive, as hostnames require.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star_p: i64 = 0 - 1
+    let star_t: u64 = 0
+    loop {
+        if t < text.len() {
+            if p < pattern.len()
+                && (pattern.byte(p) == 63
+                    || lower_byte(pattern.byte(p)) == lower_byte(text.byte(t))) {
+                p = p + 1
+                t = t + 1
+                continue
+            }
+            if p < pattern.len() && pattern.byte(p) == 42 {
+                star_p = p.to_i64()
+                star_t = t
+                p = p + 1
+                continue
+            }
+            if star_p >= 0 {
+                p = (star_p + 1).to_u64()
+                star_t = star_t + 1
+                t = star_t
+                continue
+            }
+            return false
+        }
+        break
+    }
+    loop {
+        if p < pattern.len() && pattern.byte(p) == 42 { p = p + 1 } else { break }
+    }
+    p == pattern.len()
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        buf.push_byte(lower_byte(s.byte(i)))
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// One pattern against a host and port. A plain pattern matches only
+// the default port 22; a [host]:port pattern matches only that port.
+priv fn pattern_matches(pattern: str, host: str, port: u64) -> bool {
+    if pattern.starts_with("[") {
+        let close: u64 = 0
+        let i: u64 = 1
+        loop {
+            if i >= pattern.len() { break }
+            if pattern.byte(i) == 93 { close = i; break }
+            i = i + 1
+        }
+        if close == 0 { return false }
+        let host_part = pattern[1..close].clone()
+        let port_part = pattern[close + 2..pattern.len()].clone()
+        let want_port = std.num.parse_u64(port_part) ?? 0
+        if want_port == 0 { return false }
+        return port == want_port && glob_match(host_part, host)
+    }
+    port == 22 && glob_match(pattern, host)
+}
+
+pub fn known_host_matches(entry: KnownHost, host: str, port: u64) -> bool {
+    if entry.hashed {
+        let name = lower_ascii(host)
+        let candidate = if port == 22 { name } else { "[${name}]:${port}" }
+        let digest = hmac_sha1(entry.salt, bytes_of(candidate))
+        return bytes_equal(digest, entry.hash)
+    }
+    let positive = false
+    for pattern in entry.patterns {
+        if pattern.starts_with("!") {
+            if pattern_matches(pattern[1..pattern.len()].clone(), host, port) {
+                return false
+            }
+        } else if pattern_matches(pattern, host, port) {
+            positive = true
+        }
+    }
+    positive
+}
+
+pub enum HostKeyVerdict {
+    Match
+    Mismatch
+    Unknown
+    Revoked
+    CertAuthority
+}
+
+// Decides what a known_hosts set says about a presented host key.
+// Revocation wins over every other signal for the same key. A plain
+// entry for the host carrying a different key is Mismatch (the key
+// changed), which callers must treat differently from Unknown (first
+// contact). CertAuthority means a @cert-authority entry covers this
+// host and the presented key is a certificate (or the CA key itself);
+// validating the certificate against that authority is the caller's
+// next step, not something this verdict asserts.
+pub fn verify_host_key(
+    entries: Vec<KnownHost>,
+    host: str,
+    port: u64,
+    key_blob: Vec<u8>,
+) -> Result<HostKeyVerdict, str> {
+    let presented = match parse_host_key(key_blob) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    for entry in entries {
+        if entry.marker == "@revoked"
+            && known_host_matches(entry, host, port)
+            && bytes_equal(entry.key_blob, key_blob) {
+            return .Ok(.Revoked)
+        }
+    }
+    for entry in entries {
+        if entry.marker.is_empty()
+            && known_host_matches(entry, host, port)
+            && bytes_equal(entry.key_blob, key_blob) {
+            return .Ok(.Match)
+        }
+    }
+    for entry in entries {
+        if entry.marker == "@cert-authority"
+            && known_host_matches(entry, host, port)
+            && (bytes_equal(entry.key_blob, key_blob)
+                || is_certificate_algorithm(presented.algorithm)) {
+            return .Ok(.CertAuthority)
+        }
+    }
+    for entry in entries {
+        if entry.marker.is_empty() && known_host_matches(entry, host, port) {
+            return .Ok(.Mismatch)
+        }
+    }
+    .Ok(.Unknown)
+}
+
+// ---------- authorized_keys ----------
+
+pub struct AuthorizedKey {
+    pub options: str
+    pub key_type: str
+    pub key_blob: Vec<u8>
+    pub comment: str
+}
+
+// A line is: [options] keytype base64 [comment]. Options are present
+// when the first field is not a key type; they may contain quoted
+// strings with spaces, which split_fields keeps together. The
+// options text is returned verbatim for the caller to interpret —
+// interpreting restriction options is an authorisation decision, and
+// unknown options must be refused there, never ignored here silently
+// by dropping them.
+pub fn parse_authorized_keys_line(line: str) -> Result<AuthorizedKey, str> {
+    let fields = match split_fields(line.trim()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let key_at: i64 = 0 - 1
+    let i: u64 = 0
+    loop {
+        if i >= fields.len() { break }
+        if is_key_type(fields[i]) { key_at = i.to_i64(); break }
+        i = i + 1
+    }
+    if key_at < 0 { return .Err("authorized_keys line has no key type") }
+    let k = key_at.to_u64()
+    if fields.len() < k + 2 { return .Err("authorized_keys line has no key material") }
+    let key_type = fields[k].clone()
+    let blob = match b64_decode(fields[k + 1]) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match check_blob_type(key_type, blob) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let options = Vec.new<str>()
+    let j: u64 = 0
+    loop {
+        if j >= k { break }
+        options.push(fields[j].clone())
+        j = j + 1
+    }
+    .Ok(AuthorizedKey {
+        options: join_fields(options, 0),
+        key_type: key_type,
+        key_blob: blob,
+        comment: join_fields(fields, k + 2),
+    })
+}
+
+pub fn parse_authorized_keys(text: str) -> Result<Vec<AuthorizedKey>, str> {
+    let entries = Vec.new<AuthorizedKey>()
+    let line_no: u64 = 0
+    for line in text.split("\n") {
+        line_no = line_no + 1
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let entry = match parse_authorized_keys_line(trimmed) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("authorized_keys line ${line_no}: ${e}"),
+        }
+        entries.push(entry)
+    }
+    .Ok(entries)
+}

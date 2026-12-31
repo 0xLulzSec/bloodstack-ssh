@@ -1,0 +1,63 @@
+namespace bloodstack_ssh
+
+// Demo: build a KEXINIT, frame it as a packet, decode it back,
+// negotiate against a server-shaped offer, and verify a host key
+// against a known_hosts entry by fingerprint and verdict.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let cookie = match hex_decode("000102030405060708090a0b0c0d0e0f") { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    let client = default_kexinit(cookie)
+    let payload = match build_kexinit(client) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    let pad_len = padding_len_for(payload.len(), 8)
+    let padding = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= pad_len { break }
+        padding.push(0)
+        i = i + 1
+    }
+    let packet = match encode_packet(payload, padding) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    let decoded = try_decode_packet(packet)
+    let parsed = match parse_kexinit(decoded.payload) { .Ok(v) => v, .Err(_) => default_kexinit(cookie.clone()) }
+    std.sys.Stdio.write_out("packet ${packet.len()} bytes, payload ${decoded.payload.len()} bytes, kex offers ${parsed.kex_algorithms.len()}\n")?
+
+    let server = KexInit {
+        cookie: cookie.clone(),
+        kex_algorithms: [
+            "sntrup761x25519-sha512".clone(),
+            "curve25519-sha256".clone(),
+            "kex-strict-s-v00@openssh.com".clone(),
+        ],
+        host_key_algorithms: ["rsa-sha2-512".clone(), "ssh-ed25519".clone()],
+        encryption_c2s: ["aes256-gcm@openssh.com".clone(), "chacha20-poly1305@openssh.com".clone()],
+        encryption_s2c: ["chacha20-poly1305@openssh.com".clone()],
+        mac_c2s: ["hmac-sha2-256".clone()],
+        mac_s2c: ["hmac-sha2-256".clone()],
+        compression_c2s: ["none".clone()],
+        compression_s2c: ["none".clone()],
+        languages_c2s: Vec.new<str>(),
+        languages_s2c: Vec.new<str>(),
+        first_kex_packet_follows: false,
+    }
+    let negotiated = match negotiate(client, server) { .Ok(v) => v, .Err(_) => Negotiated {
+        kex: "".clone(), host_key: "".clone(),
+        encryption_c2s: "".clone(), encryption_s2c: "".clone(),
+        mac_c2s: "".clone(), mac_s2c: "".clone(),
+        compression_c2s: "".clone(), compression_s2c: "".clone(),
+        language_c2s: "".clone(), language_s2c: "".clone(),
+    } }
+    std.sys.Stdio.write_out("negotiated ${negotiated.kex} + ${negotiated.host_key} + ${negotiated.encryption_c2s}\n")?
+
+    let host_line = "example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILDWZupKu68SRVARsBzOmYOtmyR/gyDImy54rvZXAUYt"
+    let entries = match parse_known_hosts(host_line) { .Ok(v) => v, .Err(_) => Vec.new<KnownHost>() }
+    let blob = entries[0].key_blob
+    let verdict = match verify_host_key(entries, "example.com", 22, blob) { .Ok(v) => v, .Err(_) => HostKeyVerdict.Unknown }
+    let verdict_text = match verdict {
+        .Match => "Match",
+        .Mismatch => "Mismatch",
+        .Unknown => "Unknown",
+        .Revoked => "Revoked",
+        .CertAuthority => "CertAuthority",
+    }
+    std.sys.Stdio.write_out("host key ${fingerprint_sha256(blob)} verdict ${verdict_text}\n")?
+}
