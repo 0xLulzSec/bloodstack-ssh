@@ -3,7 +3,7 @@ Package {
     name: "bloodstack_ssh_example"
     version: "0.1.0"
     entry: "bloodstack_ssh.main"
-    caps: [.Stdio]
+    caps: [.Stdio, .Random]
     deps: [
         Dep { name: "bloodstack_ssh", source: .Path { path: ".." }, caps: [] }
     ]

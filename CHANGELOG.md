@@ -1,8 +1,31 @@
 # Changelog
 
-## [Unreleased]
+## Unreleased
 
-## [0.1.0] - 2026-12-31
+- Audit fix (breaking): certificates are fully parsed and
+  verified — `CertAuthority` now requires a valid host
+  certificate (principal, validity window at a caller-supplied
+  time via `verify_host_key_at`, Ed25519 CA signature) and never
+  fires for an opaque blob, a substring algorithm name, or the CA
+  key presented plainly; plain `Mismatch` and `@revoked` (incl.
+  revoked CA) win over it. Strict-kex markers are directional
+  (`offers_strict_kex_as_client`/`_as_server`,
+  `strict_kex_active`, `StrictKexGuard`; wrong-side markers fail
+  negotiation; `offers_strict_kex` removed). Negotiation and
+  `build_kexinit` enforce an algorithm allowlist floor (no
+  `none`/SHA-1/MD5/arcfour/CBC/compression); empty MAC lists are
+  accepted for AEAD peers; `negotiated_host_key_matches` binds
+  the presented blob to the negotiated algorithm. RSA keys need
+  a 2048–8192-bit modulus and `e < n`; ECDSA points are verified
+  on-curve and signature `r`/`s` below the order; `ssh-rsa`
+  signatures and unknown key algorithms are refused;
+  security-key signatures parse flags/counter
+  (`build_signature_sk`). `is_key_type`/`is_certificate_algorithm`
+  match exact names; `authorized_keys` options are one validated
+  field. Version lines count CRLF in the 255 limit and banner
+  lines are handled (`parse_version_exchange`);
+  `build_disconnect`/`build_service_request` return `Result` and
+  refuse out-of-range values; packet block sizes are 8/16/32 only.
 
 - Audit fix: `mpint` zero must be the empty string (`[0x00]`
   rejected); RSA `e`/`n` and ECDSA signature `r`/`s` reject
@@ -22,6 +45,8 @@
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
+
+## 0.1.0
 
 Stage 1: protocol research and the parsing/framing foundation.
 
@@ -45,12 +70,3 @@ Stage 1: protocol research and the parsing/framing foundation.
   verification verdicts, and `authorized_keys` with options.
 - SHA-1/HMAC-SHA1 in pure Blood, solely for hashed `known_hosts`.
 - 27 tests, including OpenSSH-generated fixtures.
-
-### Known limitations
-
-- Stage 1 only: this is not yet an SSH client or server. Transport
-  encryption, authentication, and channels are later stages in
-  `DESIGN.md`; the package opens no sockets, reads no files, and
-  handles no secret material. Certificates are parsed as opaque blobs.
-
-Tested with Blood toolchain 0.0.28.

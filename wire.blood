@@ -24,6 +24,17 @@ pub fn str_of_bytes(bs: Vec<u8>) -> Result<str, str> {
     }
 }
 
+// Only for buffers this package filled with ASCII bytes itself
+// (base64/hex/name-list/version): the decode cannot fail, and the
+// Err arm is a loud sentinel, never a silent empty string that a
+// scanner could mistake for valid empty input (ERR-20261231-003).
+priv fn ascii_str(buf: std.bytes.Bytes) -> str {
+    match try buf.to_str() {
+        .Ok(v) => v,
+        .Err(_) => "invalid-ascii-buffer".clone(),
+    }
+}
+
 pub fn vec_of_32(a: [u8; 32]) -> Vec<u8> {
     let out = Vec.new<u8>()
     for b in a { out.push(b) }
@@ -62,7 +73,7 @@ pub fn b64_encode(bs: Vec<u8>) -> str {
         else { buf.push_byte(61) }
         i = i + 3
     }
-    buf.to_str() ?? ""
+    ascii_str(buf)
 }
 
 priv fn b64_val(b: u8) -> i64 {
@@ -126,7 +137,7 @@ pub fn hex_encode(bs: Vec<u8>) -> str {
         buf.push_byte(HEX.byte(b.to_u64() >> 4))
         buf.push_byte(HEX.byte(b.to_u64() & 15))
     }
-    buf.to_str() ?? ""
+    ascii_str(buf)
 }
 
 priv fn hex_val(b: u8) -> i64 {
@@ -193,6 +204,18 @@ pub fn Reader.u32(mut r: Reader) -> Result<u64, str> {
         + b[2].to_u64() * 256 + b[3].to_u64())
 }
 
+pub fn Reader.u64(mut r: Reader) -> Result<u64, str> {
+    let b = match r.bytes(8) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        v = (v << 8) | b[i].to_u64()
+        i = i + 1
+    }
+    .Ok(v)
+}
+
 pub fn Reader.boolean(mut r: Reader) -> Result<bool, str> {
     let v = match r.u8() { .Ok(x) => x, .Err(e) => return .Err(e) }
     // RFC 4251: 0 is FALSE, any non-zero value is TRUE.
@@ -245,6 +268,20 @@ pub fn put_u32(out: Vec<u8>, v: u64) -> Vec<u8> {
     next.push(((v >> 8) & 255).to_u8())
     next.push((v & 255).to_u8())
     next
+}
+
+// Checked writers: put_u8/put_u32 above mask to the field width
+// (kept for internal callers whose values are already bounded);
+// anything derived from caller input must go through these so an
+// out-of-range value is refused instead of silently truncated.
+pub fn put_u8_checked(out: Vec<u8>, v: u64) -> Result<Vec<u8>, str> {
+    if v > 255 { return .Err("byte value exceeds 255") }
+    .Ok(put_u8(out, v))
+}
+
+pub fn put_u32_checked(out: Vec<u8>, v: u64) -> Result<Vec<u8>, str> {
+    if v > 4294967295 { return .Err("uint32 value exceeds 2^32-1") }
+    .Ok(put_u32(out, v))
 }
 
 pub fn put_boolean(out: Vec<u8>, v: bool) -> Vec<u8> {
@@ -313,7 +350,7 @@ pub fn join_name_list(names: Vec<str>) -> Result<str, str> {
         buf.push_str(names[i])
         i = i + 1
     }
-    .Ok(buf.to_str() ?? "")
+    .Ok(ascii_str(buf))
 }
 
 pub fn name_list_contains(names: Vec<str>, want: str) -> bool {
@@ -484,22 +521,44 @@ priv fn valid_software(s: str) -> bool {
 // "2.0 capable") are accepted; anything else is refused so a caller
 // cannot drift into speaking SSH-1.
 pub fn parse_version_line(line: str) -> Result<Version, str> {
+    // RFC 4253 section 4.2: the identification string is at most
+    // 255 characters INCLUDING the terminating CRLF. A bare LF or
+    // CR terminator is not the wire format and is refused; a line
+    // handed over without its CRLF must leave room for it.
     let s = line.clone()
-    if s.ends_with("\n") { s = s[0..s.len() - 1].clone() }
-    if s.ends_with("\r") { s = s[0..s.len() - 1].clone() }
-    if s.len() > 255 { return .Err("version line exceeds 255 characters") }
+    if s.ends_with("\r\n") {
+        if s.len() > 255 {
+            return .Err("version line exceeds 255 characters including CRLF")
+        }
+        s = s[0..s.len() - 2].clone()
+    } else if s.ends_with("\n") || s.ends_with("\r") {
+        return .Err("version line must end with CRLF, not a bare CR or LF")
+    } else if s.len() > 253 {
+        return .Err("version line exceeds 255 characters including CRLF")
+    }
+    // Printable ASCII only, checked before any slicing so a
+    // multi-byte character can never be cut in half.
+    let a: u64 = 0
+    loop {
+        if a >= s.len() { break }
+        let b = s.byte(a)
+        if b < 32 || b > 126 {
+            return .Err("invalid character in version line")
+        }
+        a = a + 1
+    }
     if !s.starts_with("SSH-") { return .Err("version line does not start with SSH-") }
     let rest = s[4..s.len()].clone()
-    let dash = rest.contains("-")
-    if !dash { return .Err("version line has no software field") }
     // Split at the first '-' after the protocol version.
     let i: u64 = 0
     let split: u64 = 0
+    let found = false
     loop {
         if i >= rest.len() { break }
-        if rest.byte(i) == 45 { split = i; break }
+        if rest.byte(i) == 45 { split = i; found = true; break }
         i = i + 1
     }
+    if !found { return .Err("version line has no software field") }
     let protocol = rest[0..split].clone()
     if protocol != "2.0" && protocol != "1.99" {
         return .Err("unsupported SSH protocol version")
@@ -518,14 +577,51 @@ pub fn parse_version_line(line: str) -> Result<Version, str> {
         j = j + 1
     }
     if !valid_software(software) { return .Err("invalid software version field") }
-    let k: u64 = 0
-    loop {
-        if k >= comment.len() { break }
-        let b = comment.byte(k)
-        if b < 32 || b > 126 { return .Err("invalid character in version comment") }
-        k = k + 1
-    }
     .Ok(Version { protocol: protocol, software: software, comment: comment })
+}
+
+// The full identification exchange (RFC 4253 section 4.2): the
+// server may send banner lines before its identification string;
+// each is CRLF-terminated, at most 255 characters including CRLF,
+// and must not start with "SSH-". At most 20 banner lines are
+// accepted so a peer cannot make the caller buffer unboundedly.
+// Input is the exact bytes received up to and including the CRLF
+// of the identification line; anything after it is an error here
+// (it belongs to the packet layer, not this parser).
+pub fn parse_version_exchange(text: str) -> Result<Version, str> {
+    let lines = text.split("\r\n")
+    // A trailing CRLF yields one empty final piece.
+    if lines.len() < 2 || !lines[lines.len() - 1].is_empty() {
+        return .Err("version exchange is not CRLF terminated")
+    }
+    if lines.len() - 1 > 21 {
+        return .Err("too many banner lines before identification")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= lines.len() - 1 { break }
+        let line = lines[i].clone()
+        if line.len() + 2 > 255 {
+            return .Err("banner or version line exceeds 255 characters including CRLF")
+        }
+        if line.starts_with("SSH-") {
+            if i != lines.len() - 2 {
+                return .Err("data after the identification line")
+            }
+            return parse_version_line("${line}\r\n")
+        }
+        let a: u64 = 0
+        loop {
+            if a >= line.len() { break }
+            let b = line.byte(a)
+            if b < 32 || b > 126 {
+                return .Err("invalid character in banner line")
+            }
+            a = a + 1
+        }
+        i = i + 1
+    }
+    .Err("no identification line in version exchange")
 }
 
 pub fn build_version_line(software: str, comment: str) -> Result<str, str> {
@@ -545,7 +641,7 @@ pub fn build_version_line(software: str, comment: str) -> Result<str, str> {
         buf.push_str(comment)
     }
     buf.push_str("\r\n")
-    let line = buf.to_str() ?? ""
+    let line = ascii_str(buf)
     if line.len() > 255 { return .Err("version line exceeds 255 characters") }
     .Ok(line)
 }
@@ -565,8 +661,16 @@ pub fn build_version_line(software: str, comment: str) -> Result<str, str> {
 pub const MAX_PACKET_LENGTH: u64 = 262144
 pub const MIN_PADDING: u64 = 4
 
+// The only block sizes SSH ciphers use. Anything else is a caller
+// bug or a peer lie; encode/decode refuse it, and the padding
+// helper falls back to the RFC minimum alignment of 8 rather than
+// computing padding for a block size no cipher has.
+pub fn valid_block_size(block_size: u64) -> bool {
+    block_size == 8 || block_size == 16 || block_size == 32
+}
+
 pub fn padding_len_for(payload_len: u64, block_size: u64) -> u64 {
-    let block = if block_size < 8 { 8 } else { block_size }
+    let block = if valid_block_size(block_size) { block_size } else { 8 }
     let total = 4 + 1 + payload_len
     let pad = block - (total % block)
     if pad < MIN_PADDING { pad + block } else { pad }
@@ -587,7 +691,10 @@ pub fn encode_packet_block(payload: Vec<u8>, padding: Vec<u8>,
     if padding.len() > 255 { return .Err("packet padding exceeds 255 bytes") }
     let packet_length = 1 + payload.len() + padding.len()
     if packet_length > MAX_PACKET_LENGTH { return .Err("packet exceeds maximum length") }
-    let block = if block_size < 8 { 8 } else { block_size }
+    if !valid_block_size(block_size) {
+        return .Err("cipher block size is not 8, 16 or 32")
+    }
+    let block = block_size
     if (4 + packet_length) % block != 0 {
         return .Err("packet size is not a multiple of the cipher block size")
     }
@@ -655,7 +762,10 @@ pub fn try_decode_packet_block(data: Vec<u8>, block_size: u64) -> PacketDecode {
     if packet_length > MAX_PACKET_LENGTH {
         return decode_error("packet_length exceeds maximum")
     }
-    let block = if block_size < 8 { 8 } else { block_size }
+    if !valid_block_size(block_size) {
+        return decode_error("cipher block size is not 8, 16 or 32")
+    }
+    let block = block_size
     if (4 + packet_length) % block != 0 {
         return decode_error("packet size is not a multiple of the cipher block size")
     }

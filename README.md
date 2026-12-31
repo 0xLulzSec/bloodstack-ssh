@@ -91,8 +91,15 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 - `SSH_MSG_KEXINIT` build/parse with all ten name-lists, the
   `first_kex_packet_follows` flag and reserved-field checking.
 - Negotiation per RFC 4253 §7.1: first algorithm on the client's
-  list that the server also offers, per category, with strict-kex
-  markers recognised and never negotiated as key exchange.
+  list that the server also offers, per category, subject to a
+  hard allowlist floor — weak or `none` algorithms
+  (`diffie-hellman-group1-sha1`, `ssh-rsa` host keys, `arcfour`,
+  `hmac-md5`, compression other than `none`, …) are never
+  selected, and `build_kexinit` refuses to offer them. Strict-kex
+  markers are directional (`offers_strict_kex_as_client` /
+  `offers_strict_kex_as_server`); a wrong-side marker fails
+  negotiation, and `StrictKexGuard` enforces the initial-kex
+  message restriction and sequence-number reset after NEWKEYS.
 - A default client profile targeting modern servers:
   `curve25519-sha256`, `ssh-ed25519` host keys,
   `chacha20-poly1305@openssh.com`, `hmac-sha2-256`, no compression,
@@ -103,12 +110,22 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 **Keys and trust files** (`keys.blood`, `sha1.blood`)
 - Host-key blob parsing for `ssh-ed25519`, `sk-ssh-ed25519@openssh.com`,
-  `ssh-rsa` / `rsa-sha2-*` and `ecdsa-sha2-nistp256/384/521`, each
-  field-checked and required to end exactly; certificate blobs and
-  unrecognised algorithms stay opaque so they still fingerprint and
-  compare byte-for-byte.
-- Signature blob parsing (including the ECDSA `r`/`s` inner shape)
-  and Ed25519 signature verification over caller-supplied data.
+  `ssh-rsa` (2048–8192-bit modulus, `3 <= e < n`) and
+  `ecdsa-sha2-nistp256/384/521` (point verified on the curve), each
+  field-checked and required to end exactly. Unrecognised
+  algorithms — including `rsa-sha2-*` presented as a key blob —
+  are refused.
+- OpenSSH certificates (`*-cert-v01@openssh.com`) are parsed in
+  full: nonce, key fields, serial, type, key id, principals,
+  validity window, critical options (unknown ones refused),
+  extensions, signing key and signature.
+  `verify_host_certificate` checks host type, principal,
+  validity at a caller-supplied time, and the CA signature
+  (Ed25519 CAs; other CA types fail closed).
+- Signature blob parsing (ECDSA `r`/`s` below the curve order,
+  RSA length bounds, security-key flags/counter; `ssh-rsa`
+  SHA-1 signatures refused) and Ed25519 signature verification
+  over caller-supplied data.
 - OpenSSH SHA256 fingerprints (`SHA256:...`, padding stripped) and
   fingerprint matching.
 - `known_hosts` parsing: plain hosts, comma lists, `*`/`?` wildcards,
@@ -117,12 +134,16 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
   `@cert-authority` and `@revoked` markers, comments.
 - Host-key verification with explicit verdicts — `Match`,
   `Mismatch` (key changed), `Unknown` (first contact), `Revoked`,
-  `CertAuthority` — where revocation wins over a plain match and a
-  plain pattern covers only port 22 while `[host]:port` covers only
-  that port.
-- `authorized_keys` parsing including the options field with quoted
-  strings kept intact and returned verbatim for the caller to
-  interpret.
+  `CertAuthority` — where revocation wins over everything, a plain
+  mismatch wins over a certificate, and `CertAuthority` is
+  returned only by `verify_host_key_at` for a certificate that
+  fully validates at the supplied time under a matching
+  `@cert-authority` entry. A plain pattern covers only port 22
+  while `[host]:port` covers only that port.
+- `authorized_keys` parsing with the options field validated
+  against the known OpenSSH option names (unknown options and
+  unquoted spaces in option values are refused) and returned
+  verbatim for the caller to enforce.
 
 Every parser fails closed: truncated input, lengths beyond the
 remaining bytes, non-canonical base64 or mpints, a key blob whose
@@ -145,7 +166,7 @@ secret material exists.
 blood test .
 ```
 
-27 tests cover RFC 4251 mpint examples, RFC 3174 / RFC 2202 hash
+38 tests cover RFC 4251 mpint examples, RFC 3174 / RFC 2202 hash
 vectors, packet framing bytes and refusal cases, KEXINIT round-trip
 and negotiation preference, and trust-file behaviour against
 fixtures generated with OpenSSH tooling (fingerprints cross-checked
