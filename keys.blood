@@ -38,89 +38,403 @@ priv fn empty_host_key(algorithm: str, blob: Vec<u8>) -> HostKey {
     }
 }
 
+// Exact algorithm allowlists. Prefix/substring matching here is
+// how "ssh-rsaXYZ" and "evil-cert-v01@openssh.com" used to pass as
+// key types and certificates; every name below is matched whole.
 pub fn is_certificate_algorithm(algorithm: str) -> bool {
-    algorithm.contains("-cert-v01@openssh.com")
+    algorithm == "ssh-ed25519-cert-v01@openssh.com"
+        || algorithm == "ssh-rsa-cert-v01@openssh.com"
+        || algorithm == "ecdsa-sha2-nistp256-cert-v01@openssh.com"
+        || algorithm == "ecdsa-sha2-nistp384-cert-v01@openssh.com"
+        || algorithm == "ecdsa-sha2-nistp521-cert-v01@openssh.com"
+        || algorithm == "sk-ssh-ed25519-cert-v01@openssh.com"
+        || algorithm == "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com"
 }
 
 pub fn is_key_type(s: str) -> bool {
-    s.starts_with("ssh-") || s.starts_with("ecdsa-")
-        || s.starts_with("sk-") || s.starts_with("rsa-sha2-")
+    s == "ssh-ed25519" || s == "ssh-rsa"
+        || s == "ecdsa-sha2-nistp256" || s == "ecdsa-sha2-nistp384"
+        || s == "ecdsa-sha2-nistp521"
+        || s == "sk-ssh-ed25519@openssh.com"
+        || s == "sk-ecdsa-sha2-nistp256@openssh.com"
+        || is_certificate_algorithm(s)
+}
+
+// ---------- big-endian magnitude arithmetic (ECDSA checks) ----------
+// Magnitudes are trimmed byte vectors (no leading zero; zero is
+// empty). Only what point-on-curve and r/s < order need.
+
+priv fn big_trim(a: Vec<u8>) -> Vec<u8> {
+    let i: u64 = 0
+    loop {
+        if i >= a.len() || a[i] != 0 { break }
+        i = i + 1
+    }
+    a.slice(i, a.len())
+}
+
+priv fn big_cmp(a: Vec<u8>, b: Vec<u8>) -> i64 {
+    let x = big_trim(a)
+    let y = big_trim(b)
+    if x.len() != y.len() {
+        return if x.len() > y.len() { 1 } else { 0 - 1 }
+    }
+    let i: u64 = 0
+    loop {
+        if i >= x.len() { break }
+        if x[i] != y[i] {
+            return if x[i] > y[i] { 1 } else { 0 - 1 }
+        }
+        i = i + 1
+    }
+    0
+}
+
+priv fn big_sub(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    // Requires a >= b.
+    let x = big_trim(a)
+    let y = big_trim(b)
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= x.len() { break }
+        out.push(0)
+        i = i + 1
+    }
+    let borrow: u64 = 0
+    let j = x.len()
+    loop {
+        if j == 0 { break }
+        j = j - 1
+        let yb = if x.len() - 1 - j < y.len() {
+            y[y.len() - 1 - (x.len() - 1 - j)].to_u64()
+        } else { 0 }
+        let sub = yb + borrow
+        if x[j].to_u64() >= sub {
+            out[j] = (x[j].to_u64() - sub).to_u8()
+            borrow = 0
+        } else {
+            out[j] = (x[j].to_u64() + 256 - sub).to_u8()
+            borrow = 1
+        }
+    }
+    big_trim(out)
+}
+
+priv fn big_add(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let x = big_trim(a)
+    let y = big_trim(b)
+    let n = if x.len() > y.len() { x.len() } else { y.len() }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= n + 1 { break }
+        out.push(0)
+        i = i + 1
+    }
+    let carry: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= n { break }
+        let xb = if j < x.len() { x[x.len() - 1 - j].to_u64() } else { 0 }
+        let yb = if j < y.len() { y[y.len() - 1 - j].to_u64() } else { 0 }
+        let sum = xb + yb + carry
+        out[n - j] = (sum & 255).to_u8()
+        carry = sum >> 8
+        j = j + 1
+    }
+    out[0] = carry.to_u8()
+    big_trim(out)
+}
+
+priv fn big_mul(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let x = big_trim(a)
+    let y = big_trim(b)
+    if x.is_empty() || y.is_empty() { return Vec.new<u8>() }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= x.len() + y.len() { break }
+        out.push(0)
+        i = i + 1
+    }
+    let xi = x.len()
+    loop {
+        if xi == 0 { break }
+        xi = xi - 1
+        let carry: u64 = 0
+        let yi = y.len()
+        loop {
+            if yi == 0 { break }
+            yi = yi - 1
+            let idx = xi + yi + 1
+            let cur = out[idx].to_u64()
+                + x[xi].to_u64() * y[yi].to_u64() + carry
+            out[idx] = (cur & 255).to_u8()
+            carry = cur >> 8
+        }
+        out[xi] = (out[xi].to_u64() + carry).to_u8()
+    }
+    big_trim(out)
+}
+
+priv fn big_mod(a: Vec<u8>, m: Vec<u8>) -> Vec<u8> {
+    // Bitwise long division; inputs here are at most ~132 bytes.
+    let rem = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        let bit: u64 = 7
+        loop {
+            // rem = rem * 2 + next bit
+            let carry = (a[i].to_u64() >> bit) & 1
+            let j = rem.len()
+            let c = carry
+            loop {
+                if j == 0 { break }
+                j = j - 1
+                let next_carry = rem[j].to_u64() >> 7
+                rem[j] = (((rem[j].to_u64() << 1) & 255) | c).to_u8()
+                c = next_carry
+            }
+            if c != 0 {
+                let shifted = Vec.new<u8>()
+                shifted.push(1)
+                for x in rem { shifted.push(x) }
+                rem = shifted
+            }
+            rem = big_trim(rem)
+            if big_cmp(rem, m) >= 0 { rem = big_sub(rem, m) }
+            if bit == 0 { break }
+            bit = bit - 1
+        }
+        i = i + 1
+    }
+    rem
+}
+
+priv fn big_mod_mul(a: Vec<u8>, b: Vec<u8>, m: Vec<u8>) -> Vec<u8> {
+    big_mod(big_mul(a, b), m)
+}
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    match hex_decode(s) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+priv fn curve_params(curve: str) -> Vec<Vec<u8>> {
+    // [p, b, order] for y^2 = x^3 - 3x + b (mod p).
+    if curve == "nistp256" {
+        return [
+            hex_bytes("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"),
+            hex_bytes("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"),
+            hex_bytes("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"),
+        ]
+    }
+    if curve == "nistp384" {
+        return [
+            hex_bytes("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"),
+            hex_bytes("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"),
+            hex_bytes("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"),
+        ]
+    }
+    if curve == "nistp521" {
+        return [
+            hex_bytes("01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            hex_bytes("0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00"),
+            hex_bytes("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"),
+        ]
+    }
+    Vec.new<Vec<u8>>()
+}
+
+priv fn ecdsa_point_valid(curve: str, point: Vec<u8>) -> bool {
+    let params = curve_params(curve)
+    if params.len() != 3 { return false }
+    let coord: u64 = 0
+    if curve == "nistp256" { coord = 32 }
+    else if curve == "nistp384" { coord = 48 }
+    else if curve == "nistp521" { coord = 66 }
+    else { return false }
+    if point.len() != 1 + 2 * coord || point[0] != 4 { return false }
+    let x = point.slice(1, 1 + coord)
+    let y = point.slice(1 + coord, point.len())
+    let prime = params[0].clone()
+    if big_cmp(x, prime) >= 0 || big_cmp(y, prime) >= 0 { return false }
+    if big_trim(x).is_empty() && big_trim(y).is_empty() { return false }
+    let lhs = big_mod_mul(y, y, prime)
+    let x3 = big_mod_mul(big_mod_mul(x, x, prime), x, prime)
+    let rhs = big_mod(big_add(x3, params[1].clone()), prime)
+    let three_x = big_mod(big_add(big_add(x, x), x), prime)
+    let rhs2 = if big_cmp(rhs, three_x) >= 0 {
+        big_sub(rhs, three_x)
+    } else {
+        big_sub(big_add(rhs, prime), three_x)
+    }
+    big_cmp(lhs, rhs2) == 0
+}
+
+priv fn magnitude_bit_len(raw: Vec<u8>) -> u64 {
+    let mag = big_trim(raw)
+    if mag.is_empty() { return 0 }
+    let top = mag[0].to_u64()
+    let bits: u64 = 0
+    let v = top
+    loop {
+        if v == 0 { break }
+        bits = bits + 1
+        v = v >> 1
+    }
+    (mag.len() - 1) * 8 + bits
+}
+
+// RSA public components: positive, e odd and at least 3, e < n,
+// n odd with a 2048..8192-bit modulus. A 1-byte modulus or e >= n
+// is not a key any conforming implementation would accept, and
+// accepting it here only creates parser differentials.
+priv fn validate_rsa_components(e: Vec<u8>, n: Vec<u8>) -> Result<u64, str> {
+    if e.is_empty() || n.is_empty() {
+        return .Err("RSA key has a zero component")
+    }
+    if e[0] >= 128 || n[0] >= 128 {
+        return .Err("RSA key component is negative")
+    }
+    if e[e.len() - 1] % 2 == 0 {
+        return .Err("RSA public exponent is even")
+    }
+    if magnitude_bit_len(e) < 2 {
+        return .Err("RSA public exponent is smaller than 3")
+    }
+    if magnitude_bit_len(e) > 33 {
+        return .Err("RSA public exponent is implausibly large")
+    }
+    if n[n.len() - 1] % 2 == 0 {
+        return .Err("RSA modulus is even")
+    }
+    let n_bits = magnitude_bit_len(n)
+    if n_bits < 2048 {
+        return .Err("RSA modulus is smaller than 2048 bits")
+    }
+    if n_bits > 8192 {
+        return .Err("RSA modulus exceeds 8192 bits")
+    }
+    if big_cmp(e, n) >= 0 {
+        return .Err("RSA public exponent is not smaller than the modulus")
+    }
+    .Ok(n_bits)
+}
+
+priv fn validate_ed25519_key(raw: Vec<u8>) -> Result<u64, str> {
+    if raw.len() != 32 {
+        return .Err("ssh-ed25519 key must be 32 bytes")
+    }
+    let all_zero = true
+    for b in raw { if b != 0 { all_zero = false } }
+    if all_zero { return .Err("ssh-ed25519 key is the zero point") }
+    .Ok(32)
+}
+
+priv fn read_key_fields(
+    mut r: Reader,
+    base: str,
+    key_in: HostKey,
+) -> Result<HostKey, str> {
+    // Reads the algorithm-specific fields for a plain key (or the
+    // key inside a certificate, where base is the plain name).
+    let key = key_in.clone()
+    if base == "ssh-ed25519" {
+        let raw = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match validate_ed25519_key(raw) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        key.ed25519_key = raw
+        return .Ok(key)
+    }
+    if base == "sk-ssh-ed25519@openssh.com" {
+        let raw = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let application = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match validate_ed25519_key(raw) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        if !application.starts_with("ssh:") || application.len() > 255 {
+            return .Err("security-key application is not an ssh: application")
+        }
+        key.ed25519_key = raw
+        key.application = application
+        return .Ok(key)
+    }
+    if base == "ssh-rsa" {
+        let e = match r.mpint_raw() { .Ok(v) => v, .Err(x) => return .Err(x) }
+        let n = match r.mpint_raw() { .Ok(v) => v, .Err(x) => return .Err(x) }
+        match validate_rsa_components(e, n) { .Ok(_) => {}, .Err(x) => return .Err(x) }
+        key.rsa_e = e
+        key.rsa_n = n
+        return .Ok(key)
+    }
+    if base == "ecdsa-sha2-nistp256" || base == "ecdsa-sha2-nistp384"
+        || base == "ecdsa-sha2-nistp521"
+        || base == "sk-ecdsa-sha2-nistp256@openssh.com" {
+        let curve = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let point = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let want_curve = if base == "sk-ecdsa-sha2-nistp256@openssh.com" {
+            "nistp256".clone()
+        } else {
+            base[11..base.len()].clone()
+        }
+        if curve != want_curve {
+            return .Err("ECDSA curve field disagrees with algorithm name")
+        }
+        if !ecdsa_point_valid(curve, point) {
+            return .Err("ECDSA point is not on the named curve")
+        }
+        key.ecdsa_curve = curve
+        key.ecdsa_point = point
+        if base == "sk-ecdsa-sha2-nistp256@openssh.com" {
+            let application = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if !application.starts_with("ssh:") || application.len() > 255 {
+                return .Err("security-key application is not an ssh: application")
+            }
+            key.application = application
+        }
+        return .Ok(key)
+    }
+    .Err("unrecognised key algorithm")
+}
+
+priv fn cert_base_algorithm(algorithm: str) -> str {
+    if algorithm == "ssh-ed25519-cert-v01@openssh.com" { return "ssh-ed25519".clone() }
+    if algorithm == "ssh-rsa-cert-v01@openssh.com" { return "ssh-rsa".clone() }
+    if algorithm == "ecdsa-sha2-nistp256-cert-v01@openssh.com" { return "ecdsa-sha2-nistp256".clone() }
+    if algorithm == "ecdsa-sha2-nistp384-cert-v01@openssh.com" { return "ecdsa-sha2-nistp384".clone() }
+    if algorithm == "ecdsa-sha2-nistp521-cert-v01@openssh.com" { return "ecdsa-sha2-nistp521".clone() }
+    if algorithm == "sk-ssh-ed25519-cert-v01@openssh.com" { return "sk-ssh-ed25519@openssh.com".clone() }
+    if algorithm == "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com" { return "sk-ecdsa-sha2-nistp256@openssh.com".clone() }
+    "".clone()
 }
 
 pub fn parse_host_key(blob: Vec<u8>) -> Result<HostKey, str> {
     let r = reader_new(blob)
     let algorithm = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
-    if !valid_name(algorithm) { return .Err("invalid key algorithm name") }
-    let key = empty_host_key(algorithm, blob)
     if is_certificate_algorithm(algorithm) {
-        // Opaque at this stage: fingerprint and byte comparison work,
-        // field-level certificate validation comes later.
-        return .Ok(key)
-    }
-    if algorithm == "ssh-ed25519" {
-        let raw = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
-        match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        if raw.len() != 32 { return .Err("ssh-ed25519 key must be 32 bytes") }
-        key.ed25519_key = raw
-        return .Ok(key)
-    }
-    if algorithm == "sk-ssh-ed25519@openssh.com" {
-        let raw = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let application = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
-        match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        if raw.len() != 32 { return .Err("sk-ssh-ed25519 key must be 32 bytes") }
-        key.ed25519_key = raw
-        key.application = application
-        return .Ok(key)
-    }
-    if algorithm == "ssh-rsa" || algorithm == "rsa-sha2-256"
-        || algorithm == "rsa-sha2-512" {
-        let e = match r.mpint_raw() { .Ok(v) => v, .Err(x) => return .Err(x) }
-        let n = match r.mpint_raw() { .Ok(v) => v, .Err(x) => return .Err(x) }
-        match r.expect_end() { .Ok(_) => {}, .Err(x) => return .Err(x) }
-        if e.is_empty() || n.is_empty() { return .Err("RSA key has a zero component") }
-        // mpint is signed; RSA components are not. A negative e/n
-        // (high bit set without the 0x00 prefix) is a different
-        // integer to a signed reader than to an unsigned one.
-        if e[0] >= 128 || n[0] >= 128 {
-            return .Err("RSA key component is negative")
+        // Certificates are parsed and structurally validated in
+        // full; an opaque blob with a certificate name is refused.
+        let cert = match parse_certificate(blob) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
         }
-        if e.len() == 1 && e[0] < 3 {
-            return .Err("RSA public exponent is smaller than 3")
-        }
-        if e[e.len() - 1] % 2 == 0 { return .Err("RSA public exponent is even") }
-        if n[n.len() - 1] % 2 == 0 { return .Err("RSA modulus is even") }
-        key.rsa_e = e
-        key.rsa_n = n
-        return .Ok(key)
+        return .Ok(cert.key)
     }
-    if algorithm.starts_with("ecdsa-sha2-") {
-        let curve = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let point = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
-        match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        let want_curve = algorithm[11..algorithm.len()].clone()
-        if curve != want_curve {
-            return .Err("ECDSA curve field disagrees with algorithm name")
-        }
-        let want_len: u64 = 0
-        if curve == "nistp256" { want_len = 65 }
-        else if curve == "nistp384" { want_len = 97 }
-        else if curve == "nistp521" { want_len = 133 }
-        else { return .Err("unsupported ECDSA curve") }
-        if point.len() != want_len || point[0] != 4 {
-            return .Err("ECDSA point is not an uncompressed curve point")
-        }
-        key.ecdsa_curve = curve
-        key.ecdsa_point = point
-        return .Ok(key)
+    if !is_key_type(algorithm) {
+        // Includes rsa-sha2-256/512, which are signature algorithm
+        // names: an RSA key blob on the wire is always "ssh-rsa".
+        return .Err("unrecognised key algorithm")
     }
-    // Unrecognised algorithm: keep the blob opaque so fingerprints
-    // and known_hosts comparison still work for future key types.
-    .Ok(key)
+    let key = empty_host_key(algorithm, blob)
+    let filled = match read_key_fields(mut r, algorithm, key) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    .Ok(filled)
 }
 
 pub fn build_host_key_ed25519(key: Vec<u8>) -> Result<Vec<u8>, str> {
-    if key.len() != 32 { return .Err("ssh-ed25519 key must be 32 bytes") }
+    match validate_ed25519_key(key) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     let out = put_string_text(Vec.new<u8>(), "ssh-ed25519")
     .Ok(put_string_bytes(out, key))
 }
@@ -129,8 +443,6 @@ pub fn build_host_key_rsa(e_raw: Vec<u8>, n_raw: Vec<u8>) -> Result<Vec<u8>, str
     let out = put_string_text(Vec.new<u8>(), "ssh-rsa")
     out = match put_mpint_raw(out, e_raw) { .Ok(v) => v, .Err(x) => return .Err(x) }
     out = match put_mpint_raw(out, n_raw) { .Ok(v) => v, .Err(x) => return .Err(x) }
-    // Round-trip through the parser so zero/negative/even
-    // components are refused at build time, as for ECDSA.
     match parse_host_key(out) {
         .Ok(_) => .Ok(out),
         .Err(e) => .Err(e),
@@ -138,15 +450,266 @@ pub fn build_host_key_rsa(e_raw: Vec<u8>, n_raw: Vec<u8>) -> Result<Vec<u8>, str
 }
 
 pub fn build_host_key_ecdsa(curve: str, point: Vec<u8>) -> Result<Vec<u8>, str> {
+    if curve != "nistp256" && curve != "nistp384" && curve != "nistp521" {
+        return .Err("unsupported ECDSA curve")
+    }
     let out = put_string_text(Vec.new<u8>(), "ecdsa-sha2-${curve}")
     out = put_string_text(out, curve)
     out = put_string_bytes(out, point)
-    // Round-trip through the parser so a malformed point or curve is
-    // refused at build time, not discovered by the peer.
     match parse_host_key(out) {
         .Ok(_) => .Ok(out),
         .Err(e) => .Err(e),
     }
+}
+
+// ---------- OpenSSH certificates (PROTOCOL.certkeys) ----------
+
+pub struct Certificate {
+    pub algorithm: str
+    pub blob: Vec<u8>
+    pub key: HostKey
+    pub serial: u64
+    pub cert_type: u64
+    pub key_id: str
+    pub principals: Vec<str>
+    pub valid_after: u64
+    pub valid_before: u64
+    pub critical_options: Vec<str>
+    pub extensions: Vec<str>
+    pub signature_key_blob: Vec<u8>
+    pub signature_blob: Vec<u8>
+    pub signed_bytes: Vec<u8>
+}
+
+priv fn parse_option_list(raw: Vec<u8>, critical: bool) -> Result<Vec<str>, str> {
+    // Nested: string name, string data, repeated; names in lexical
+    // order with no duplicates (PROTOCOL.certkeys).
+    let r = reader_new(raw)
+    let names = Vec.new<str>()
+    loop {
+        if r.remaining() == 0 { break }
+        let name = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let data = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if !valid_name(name) {
+            return .Err("invalid certificate option name")
+        }
+        if names.len() > 0 && name <= names[names.len() - 1] {
+            return .Err("certificate options are not in lexical order")
+        }
+        if critical {
+            let known = name == "force-command" || name == "source-address"
+                || name == "verify-required"
+            if !known {
+                return .Err("unknown critical certificate option")
+            }
+            if name == "verify-required" && !data.is_empty() {
+                return .Err("verify-required critical option carries data")
+            }
+            if name != "verify-required" {
+                // Value is itself a nested string.
+                let inner = reader_new(data)
+                match inner.string_text() {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+                match inner.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            }
+        }
+        names.push(name)
+    }
+    .Ok(names)
+}
+
+pub fn parse_certificate(blob: Vec<u8>) -> Result<Certificate, str> {
+    let r = reader_new(blob)
+    let algorithm = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if !is_certificate_algorithm(algorithm) {
+        return .Err("blob is not an OpenSSH certificate")
+    }
+    let nonce = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if nonce.len() < 16 || nonce.len() > 64 {
+        return .Err("certificate nonce has an implausible length")
+    }
+    let base = cert_base_algorithm(algorithm)
+    let key = empty_host_key(algorithm, blob)
+    let filled = match read_key_fields(mut r, base, key) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let serial = match r.u64() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let cert_type = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if cert_type != 1 && cert_type != 2 {
+        return .Err("certificate type is neither user (1) nor host (2)")
+    }
+    let key_id = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if key_id.len() > 255 {
+        return .Err("certificate key id is too long")
+    }
+    let principals_raw = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pr = reader_new(principals_raw)
+    let principals = Vec.new<str>()
+    loop {
+        if pr.remaining() == 0 { break }
+        let principal = match pr.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if principal.is_empty() || principal.len() > 255
+            || !valid_host_pattern(principal) {
+            return .Err("invalid certificate principal")
+        }
+        principals.push(principal)
+        if principals.len() > 256 {
+            return .Err("certificate has too many principals")
+        }
+    }
+    let valid_after = match r.u64() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let valid_before = match r.u64() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if valid_after >= valid_before {
+        return .Err("certificate validity window is empty or inverted")
+    }
+    // PROTOCOL.certkeys order after the validity window is
+    // critical options, extensions, then the reserved string.
+    // (Host certificates usually carry all three empty, which
+    // hid a reserved-first misreading that rejected every user
+    // certificate with extensions as an unknown critical
+    // option; pinned by the user-certificate fixtures in tests.)
+    let critical_raw = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let critical = match parse_option_list(critical_raw, true) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let extensions_raw = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let extensions = match parse_option_list(extensions_raw, false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let reserved = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if !reserved.is_empty() {
+        return .Err("certificate reserved field is not empty")
+    }
+    let signature_key_blob = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ca = match parse_host_key(signature_key_blob) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if is_certificate_algorithm(ca.algorithm) {
+        return .Err("certificate signing key is itself a certificate")
+    }
+    // The signature covers every byte before the signature field.
+    let signed_bytes = blob.slice(0, r.position())
+    let signature_blob = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let sig = match parse_signature(signature_blob) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !signature_algorithm_for_key(ca.algorithm, sig.algorithm) {
+        return .Err("certificate signature algorithm disagrees with the CA key")
+    }
+    .Ok(Certificate {
+        algorithm: algorithm,
+        blob: blob.clone(),
+        key: filled,
+        serial: serial,
+        cert_type: cert_type,
+        key_id: key_id,
+        principals: principals,
+        valid_after: valid_after,
+        valid_before: valid_before,
+        critical_options: critical,
+        extensions: extensions,
+        signature_key_blob: signature_key_blob,
+        signature_blob: signature_blob,
+        signed_bytes: signed_bytes,
+    })
+}
+
+priv fn signature_algorithm_for_key(key_algorithm: str, sig_algorithm: str) -> bool {
+    if key_algorithm == "ssh-ed25519" { return sig_algorithm == "ssh-ed25519" }
+    if key_algorithm == "ssh-rsa" {
+        return sig_algorithm == "rsa-sha2-256" || sig_algorithm == "rsa-sha2-512"
+    }
+    if key_algorithm == "ecdsa-sha2-nistp256"
+        || key_algorithm == "ecdsa-sha2-nistp384"
+        || key_algorithm == "ecdsa-sha2-nistp521" {
+        return sig_algorithm == key_algorithm
+    }
+    if key_algorithm == "sk-ssh-ed25519@openssh.com" {
+        return sig_algorithm == key_algorithm
+    }
+    if key_algorithm == "sk-ecdsa-sha2-nistp256@openssh.com" {
+        return sig_algorithm == key_algorithm
+    }
+    false
+}
+
+// Full host-certificate verification against a trusted CA blob at
+// a caller-supplied time (unix seconds): host type, a principal
+// matching the host, validity window containing `now`, no critical
+// options (none are defined for host certificates), the embedded
+// signing key byte-identical to the trusted CA, and a valid CA
+// signature over the certificate body. Ed25519, RSA
+// (rsa-sha2-256/512) and ECDSA (nistp256/384/521) CAs are
+// signature-checked; security-key CAs, whose signed-data
+// construction differs (PROTOCOL.u2f), and any other CA type fail
+// closed (false) rather than passing unchecked. The certificate
+// struct is re-parsed from its blob and must agree field for
+// field, so a hand-forged struct cannot substitute a different
+// signed body, principal list, or validity window.
+pub fn verify_host_certificate(
+    cert: Certificate,
+    ca_blob: Vec<u8>,
+    host: str,
+    now: u64,
+) -> bool {
+    let parsed = match parse_certificate(cert.blob) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if parsed.cert_type != cert.cert_type
+        || parsed.valid_after != cert.valid_after
+        || parsed.valid_before != cert.valid_before
+        || parsed.principals.len() != cert.principals.len()
+        || !bytes_equal(parsed.signed_bytes, cert.signed_bytes)
+        || !bytes_equal(parsed.signature_key_blob, cert.signature_key_blob)
+        || !bytes_equal(parsed.signature_blob, cert.signature_blob) {
+        return false
+    }
+    let pi: u64 = 0
+    loop {
+        if pi >= parsed.principals.len() { break }
+        if parsed.principals[pi] != cert.principals[pi] { return false }
+        pi = pi + 1
+    }
+    if parsed.cert_type != 2 { return false }
+    if !parsed.critical_options.is_empty() { return false }
+    if now < parsed.valid_after || now > parsed.valid_before { return false }
+    if parsed.principals.is_empty() { return false }
+    let principal_ok = false
+    for principal in parsed.principals {
+        if glob_match(principal, host) { principal_ok = true }
+    }
+    if !principal_ok { return false }
+    if !bytes_equal(parsed.signature_key_blob, ca_blob) { return false }
+    let ca = match parse_host_key(ca_blob) { .Ok(v) => v, .Err(_) => return false }
+    if is_certificate_algorithm(ca.algorithm) { return false }
+    let sig = match parse_signature(parsed.signature_blob) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if !signature_algorithm_for_key(ca.algorithm, sig.algorithm) {
+        return false
+    }
+    if ca.algorithm == "ssh-ed25519" {
+        return verify_ed25519_signature(ca, sig, parsed.signed_bytes)
+    }
+    if ca.algorithm == "ssh-rsa" {
+        return verify_rsa_signature(ca, sig, parsed.signed_bytes)
+    }
+    if ca.algorithm == "ecdsa-sha2-nistp256"
+        || ca.algorithm == "ecdsa-sha2-nistp384"
+        || ca.algorithm == "ecdsa-sha2-nistp521" {
+        return verify_ecdsa_signature(ca, sig, parsed.signed_bytes)
+    }
+    false
 }
 
 // ---------- signature blobs ----------
@@ -155,53 +718,124 @@ pub struct Signature {
     pub algorithm: str
     pub blob: Vec<u8>
     pub signature: Vec<u8>
+    pub flags: u64
+    pub counter: u64
+}
+
+pub fn is_signature_algorithm(algorithm: str) -> bool {
+    // ssh-rsa (SHA-1) and ssh-dss are deliberately absent: a
+    // signature blob naming them is refused, not negotiated down.
+    algorithm == "ssh-ed25519"
+        || algorithm == "rsa-sha2-256" || algorithm == "rsa-sha2-512"
+        || algorithm == "ecdsa-sha2-nistp256"
+        || algorithm == "ecdsa-sha2-nistp384"
+        || algorithm == "ecdsa-sha2-nistp521"
+        || algorithm == "sk-ssh-ed25519@openssh.com"
+        || algorithm == "sk-ecdsa-sha2-nistp256@openssh.com"
+}
+
+priv fn validate_ecdsa_signature(curve: str, signature: Vec<u8>) -> Result<u64, str> {
+    let inner = reader_new(signature)
+    let rv = match inner.mpint_raw() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let sv = match inner.mpint_raw() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match inner.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if rv.is_empty() || sv.is_empty() {
+        return .Err("ECDSA signature component is zero")
+    }
+    if rv[0] >= 128 || sv[0] >= 128 {
+        return .Err("ECDSA signature component is negative")
+    }
+    let params = curve_params(curve)
+    if params.len() != 3 { return .Err("unsupported ECDSA curve") }
+    let order = params[2].clone()
+    if big_cmp(rv, order) >= 0 || big_cmp(sv, order) >= 0 {
+        return .Err("ECDSA signature component is not below the curve order")
+    }
+    .Ok(1)
 }
 
 pub fn parse_signature(blob: Vec<u8>) -> Result<Signature, str> {
     let r = reader_new(blob)
     let algorithm = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
-    if !valid_name(algorithm) { return .Err("invalid signature algorithm name") }
+    if !is_signature_algorithm(algorithm) {
+        return .Err("unrecognised or weak signature algorithm")
+    }
     let signature = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let flags: u64 = 0
+    let counter: u64 = 0
+    if algorithm == "sk-ssh-ed25519@openssh.com"
+        || algorithm == "sk-ecdsa-sha2-nistp256@openssh.com" {
+        // PROTOCOL.u2f: byte flags, uint32 counter follow the
+        // signature string.
+        flags = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        counter = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    }
     match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
     if signature.is_empty() { return .Err("signature is empty") }
-    if algorithm == "ssh-ed25519" && signature.len() != 64 {
-        return .Err("ssh-ed25519 signature must be 64 bytes")
-    }
-    if algorithm.starts_with("ecdsa-sha2-") {
-        // The signature string itself holds mpint r and mpint s.
-        let inner = reader_new(signature)
-        let rv = match inner.mpint_raw() { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let sv = match inner.mpint_raw() { .Ok(v) => v, .Err(e) => return .Err(e) }
-        match inner.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        if rv.is_empty() || sv.is_empty() {
-            return .Err("ECDSA signature component is zero")
-        }
-        if rv[0] >= 128 || sv[0] >= 128 {
-            return .Err("ECDSA signature component is negative")
-        }
-        // r and s are below the curve order: at most 32/48/66
-        // bytes of magnitude for nistp256/384/521.
-        let max_len: u64 = if algorithm == "ecdsa-sha2-nistp256" { 32 }
-            else if algorithm == "ecdsa-sha2-nistp384" { 48 }
-            else if algorithm == "ecdsa-sha2-nistp521" { 66 }
-            else { 0 }
-        if max_len == 0 {
-            return .Err("unsupported ECDSA curve")
-        }
-        let r_mag = if rv[0] == 0 { rv.len() - 1 } else { rv.len() }
-        let s_mag = if sv[0] == 0 { sv.len() - 1 } else { sv.len() }
-        if r_mag > max_len || s_mag > max_len {
-            return .Err("ECDSA signature component exceeds the curve order size")
+    if algorithm == "ssh-ed25519" || algorithm == "sk-ssh-ed25519@openssh.com" {
+        if signature.len() != 64 {
+            return .Err("ssh-ed25519 signature must be 64 bytes")
         }
     }
-    .Ok(Signature { algorithm: algorithm, blob: blob.clone(), signature: signature })
+    if algorithm == "rsa-sha2-256" || algorithm == "rsa-sha2-512" {
+        // An RSA signature is exactly one modulus wide; with the
+        // 2048..8192-bit key floor that is 256..1024 bytes.
+        if signature.len() < 256 || signature.len() > 1024 {
+            return .Err("RSA signature length is outside 256..1024 bytes")
+        }
+    }
+    if algorithm == "ecdsa-sha2-nistp256" || algorithm == "ecdsa-sha2-nistp384"
+        || algorithm == "ecdsa-sha2-nistp521" {
+        let curve = algorithm[11..algorithm.len()].clone()
+        match validate_ecdsa_signature(curve, signature) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+    }
+    if algorithm == "sk-ecdsa-sha2-nistp256@openssh.com" {
+        match validate_ecdsa_signature("nistp256", signature) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(Signature {
+        algorithm: algorithm,
+        blob: blob.clone(),
+        signature: signature,
+        flags: flags,
+        counter: counter,
+    })
 }
 
 pub fn build_signature(algorithm: str, signature: Vec<u8>) -> Result<Vec<u8>, str> {
+    if algorithm == "sk-ssh-ed25519@openssh.com"
+        || algorithm == "sk-ecdsa-sha2-nistp256@openssh.com" {
+        return .Err("security-key signatures need flags and counter; use build_signature_sk")
+    }
     let out = put_string_text(Vec.new<u8>(), algorithm)
     let blob = put_string_bytes(out, signature)
     match parse_signature(blob) {
         .Ok(_) => .Ok(blob),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn build_signature_sk(
+    algorithm: str,
+    signature: Vec<u8>,
+    flags: u64,
+    counter: u64,
+) -> Result<Vec<u8>, str> {
+    if algorithm != "sk-ssh-ed25519@openssh.com"
+        && algorithm != "sk-ecdsa-sha2-nistp256@openssh.com" {
+        return .Err("not a security-key signature algorithm")
+    }
+    let out = put_string_text(Vec.new<u8>(), algorithm)
+    out = put_string_bytes(out, signature)
+    out = match put_u8_checked(out, flags) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    out = match put_u32_checked(out, counter) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match parse_signature(out) {
+        .Ok(_) => .Ok(out),
         .Err(e) => .Err(e),
     }
 }
@@ -224,6 +858,444 @@ pub fn verify_ed25519_signature(key: HostKey, sig: Signature, data: Vec<u8>) -> 
         i = i + 1
     }
     std.crypto.ed25519_verify_bytes(raw, data, sig.signature) is .Valid
+}
+
+// ---------- RSA / ECDSA signature verification ----------
+//
+// Pure Blood over std.bigint (public data only: no secret
+// material, so no constant-time requirement on the exponent or
+// scalars, which are the public exponent and signature-derived
+// values). Every entry point re-validates the key components and
+// signature shape instead of trusting that the structs came from
+// the parsers, and every size is capped before arithmetic:
+// RSA modulus 2048..8192 bits with e at most 33 bits (enforced by
+// validate_rsa_components), ECDSA coordinates at most 66 bytes.
+// Any arithmetic failure collapses to false, never to a pass.
+
+priv fn bigint_from_bytes(bs: Vec<u8>) -> Result<std.bigint.BigInt, str> {
+    if bs.len() > 1024 {
+        return .Err("integer exceeds the 1024-byte verification cap")
+    }
+    let mag = big_trim(bs)
+    if mag.is_empty() { return .Ok(std.bigint.BigInt.zero()) }
+    match try std.bigint.BigInt.parse_radix(hex_encode(mag), 16) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("integer magnitude did not parse"),
+    }
+}
+
+priv fn bigint_to_bytes(x: std.bigint.BigInt, len: u64) -> Vec<u8> {
+    // Fixed-width big-endian; empty vec is the fail-closed
+    // sentinel for negative, oversized, or unencodable values.
+    if len == 0 || len > 1024 || std.bigint.BigInt.is_neg(x) {
+        return Vec.new<u8>()
+    }
+    let hex = std.bigint.BigInt.to_str_radix(x, 16)
+    if hex.len() > len * 2 { return Vec.new<u8>() }
+    let padded = hex.clone()
+    loop {
+        if padded.len() >= len * 2 { break }
+        padded = "0${padded}"
+    }
+    match hex_decode(padded) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+priv fn bi(n: u64) -> std.bigint.BigInt {
+    std.bigint.BigInt.from_u64(n)
+}
+
+priv fn mod_norm(
+    a: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> std.bigint.BigInt {
+    if !std.bigint.BigInt.is_pos(m) { return std.bigint.BigInt.zero() }
+    let r = match try std.bigint.BigInt.rem(a, m) {
+        .Ok(v) => v,
+        .Err(_) => return std.bigint.BigInt.zero(),
+    }
+    if std.bigint.BigInt.is_neg(r) {
+        std.bigint.BigInt.add(r, m)
+    } else {
+        r
+    }
+}
+
+priv fn mod_add(
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> std.bigint.BigInt {
+    mod_norm(std.bigint.BigInt.add(a, b), m)
+}
+
+priv fn mod_sub(
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> std.bigint.BigInt {
+    mod_norm(std.bigint.BigInt.sub(a, b), m)
+}
+
+priv fn mod_mul(
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> std.bigint.BigInt {
+    mod_norm(std.bigint.BigInt.mul(a, b), m)
+}
+
+priv fn mod_pow(
+    base: std.bigint.BigInt,
+    exp_bytes: Vec<u8>,
+    m: std.bigint.BigInt,
+) -> std.bigint.BigInt {
+    // Square-and-multiply over at most 1024 exponent bytes; the
+    // callers cap exponents far below that (RSA e <= 33 bits,
+    // ECDSA Fermat exponent one coordinate wide).
+    if exp_bytes.len() > 1024 || !std.bigint.BigInt.is_pos(m) {
+        return std.bigint.BigInt.zero()
+    }
+    let result = mod_norm(std.bigint.BigInt.one(), m)
+    let b = mod_norm(base, m)
+    for byte in exp_bytes {
+        let bit: u64 = 7
+        loop {
+            result = mod_mul(result, result, m)
+            if ((byte.to_u64() >> bit) & 1) == 1 {
+                result = mod_mul(result, b, m)
+            }
+            if bit == 0 { break }
+            bit = bit - 1
+        }
+    }
+    result
+}
+
+priv fn mod_inv_prime(
+    a: std.bigint.BigInt,
+    prime: std.bigint.BigInt,
+    coord_len: u64,
+) -> std.bigint.BigInt {
+    // Fermat inverse a^(p-2) mod p; p and the curve order are
+    // prime for every supported curve. Zero is the fail-closed
+    // sentinel (a == 0 has no inverse).
+    let a_norm = mod_norm(a, prime)
+    if std.bigint.BigInt.is_zero(a_norm) {
+        return std.bigint.BigInt.zero()
+    }
+    let exp = std.bigint.BigInt.sub(prime, bi(2))
+    let exp_bytes = bigint_to_bytes(exp, coord_len)
+    if exp_bytes.len() != coord_len {
+        return std.bigint.BigInt.zero()
+    }
+    mod_pow(a_norm, exp_bytes, prime)
+}
+
+// Verify an rsa-sha2-256 / rsa-sha2-512 signature blob over data
+// with a parsed RSA host key (RFC 8332, PKCS#1 v1.5). The
+// encoded message is reconstructed in full and compared with
+// ct_eq: no DigestInfo prefix parsing, so the classic
+// BER-parsing forgeries have nothing to latch onto.
+pub fn verify_rsa_signature(key: HostKey, sig: Signature, data: Vec<u8>) -> bool {
+    if key.algorithm != "ssh-rsa" { return false }
+    if sig.algorithm != "rsa-sha2-256" && sig.algorithm != "rsa-sha2-512" {
+        return false
+    }
+    match validate_rsa_components(key.rsa_e, key.rsa_n) {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    let n_mag = big_trim(key.rsa_n)
+    let k = n_mag.len()
+    if sig.signature.len() != k { return false }
+    if big_cmp(sig.signature, n_mag) >= 0 { return false }
+    let digest = Vec.new<u8>()
+    let prefix = Vec.new<u8>()
+    if sig.algorithm == "rsa-sha2-256" {
+        digest = vec_of_32(std.crypto.sha256(data))
+        prefix = hex_bytes("3031300d060960864801650304020105000420")
+    } else {
+        for b in std.crypto.sha512(data) { digest.push(b) }
+        prefix = hex_bytes("3051300d060960864801650304020305000440")
+    }
+    let t_len = prefix.len() + digest.len()
+    if k < t_len + 11 { return false }
+    let expected = Vec.new<u8>()
+    expected.push(0)
+    expected.push(1)
+    let ps: u64 = 0
+    loop {
+        if ps >= k - t_len - 3 { break }
+        expected.push(255)
+        ps = ps + 1
+    }
+    expected.push(0)
+    for b in prefix { expected.push(b) }
+    for b in digest { expected.push(b) }
+    let s_val = match bigint_from_bytes(sig.signature) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let n_val = match bigint_from_bytes(n_mag) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let m_val = mod_pow(s_val, big_trim(key.rsa_e), n_val)
+    let em = bigint_to_bytes(m_val, k)
+    if em.len() != k { return false }
+    std.crypto.ct_eq(em, expected)
+}
+
+priv fn ec_coord_len(curve: str) -> u64 {
+    if curve == "nistp256" { return 32 }
+    if curve == "nistp384" { return 48 }
+    if curve == "nistp521" { return 66 }
+    0
+}
+
+priv fn curve_generator(curve: str) -> Vec<Vec<u8>> {
+    if curve == "nistp256" {
+        return [
+            hex_bytes("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+            hex_bytes("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+        ]
+    }
+    if curve == "nistp384" {
+        return [
+            hex_bytes("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"),
+            hex_bytes("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"),
+        ]
+    }
+    if curve == "nistp521" {
+        return [
+            hex_bytes("00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66"),
+            hex_bytes("011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650"),
+        ]
+    }
+    Vec.new<Vec<u8>>()
+}
+
+// Jacobian points as [X, Y, Z] with affine x = X/Z^2, y = Y/Z^3;
+// Z == 0 is the point at infinity. Curve a = -3 throughout.
+priv fn ec_infinity() -> Vec<std.bigint.BigInt> {
+    [std.bigint.BigInt.zero(), std.bigint.BigInt.one(),
+        std.bigint.BigInt.zero()]
+}
+
+priv fn ec_double(
+    pt: Vec<std.bigint.BigInt>,
+    p: std.bigint.BigInt,
+) -> Vec<std.bigint.BigInt> {
+    if std.bigint.BigInt.is_zero(pt[2])
+        || std.bigint.BigInt.is_zero(pt[1]) {
+        return ec_infinity()
+    }
+    let y2 = mod_mul(pt[1], pt[1], p)
+    let s_val = mod_mul(bi(4), mod_mul(pt[0], y2, p), p)
+    let z2 = mod_mul(pt[2], pt[2], p)
+    let m_val = mod_mul(bi(3),
+        mod_mul(mod_sub(pt[0], z2, p), mod_add(pt[0], z2, p), p), p)
+    let x3 = mod_sub(mod_mul(m_val, m_val, p),
+        mod_mul(bi(2), s_val, p), p)
+    let y3 = mod_sub(
+        mod_mul(m_val, mod_sub(s_val, x3, p), p),
+        mod_mul(bi(8), mod_mul(y2, y2, p), p), p)
+    let z3 = mod_mul(bi(2), mod_mul(pt[1], pt[2], p), p)
+    [x3, y3, z3]
+}
+
+priv fn ec_add_mixed(
+    pt: Vec<std.bigint.BigInt>,
+    qx: std.bigint.BigInt,
+    qy: std.bigint.BigInt,
+    p: std.bigint.BigInt,
+) -> Vec<std.bigint.BigInt> {
+    if std.bigint.BigInt.is_zero(pt[2]) {
+        return [qx.clone(), qy.clone(), std.bigint.BigInt.one()]
+    }
+    let z2 = mod_mul(pt[2], pt[2], p)
+    let u2 = mod_mul(qx, z2, p)
+    let s2 = mod_mul(qy, mod_mul(pt[2], z2, p), p)
+    let h = mod_sub(u2, pt[0], p)
+    let r_val = mod_sub(s2, pt[1], p)
+    if std.bigint.BigInt.is_zero(h) {
+        if std.bigint.BigInt.is_zero(r_val) {
+            return ec_double(pt, p)
+        }
+        return ec_infinity()
+    }
+    let h2 = mod_mul(h, h, p)
+    let h3 = mod_mul(h, h2, p)
+    let x3 = mod_sub(mod_sub(mod_mul(r_val, r_val, p), h3, p),
+        mod_mul(bi(2), mod_mul(pt[0], h2, p), p), p)
+    let y3 = mod_sub(
+        mod_mul(r_val, mod_sub(mod_mul(pt[0], h2, p), x3, p), p),
+        mod_mul(pt[1], h3, p), p)
+    let z3 = mod_mul(h, pt[2], p)
+    [x3, y3, z3]
+}
+
+priv fn ec_add(
+    a_pt: Vec<std.bigint.BigInt>,
+    b_pt: Vec<std.bigint.BigInt>,
+    p: std.bigint.BigInt,
+) -> Vec<std.bigint.BigInt> {
+    if std.bigint.BigInt.is_zero(a_pt[2]) { return b_pt.clone() }
+    if std.bigint.BigInt.is_zero(b_pt[2]) { return a_pt.clone() }
+    let z1z1 = mod_mul(a_pt[2], a_pt[2], p)
+    let z2z2 = mod_mul(b_pt[2], b_pt[2], p)
+    let u1 = mod_mul(a_pt[0], z2z2, p)
+    let u2 = mod_mul(b_pt[0], z1z1, p)
+    let s1 = mod_mul(a_pt[1], mod_mul(b_pt[2], z2z2, p), p)
+    let s2 = mod_mul(b_pt[1], mod_mul(a_pt[2], z1z1, p), p)
+    let h = mod_sub(u2, u1, p)
+    let r_val = mod_sub(s2, s1, p)
+    if std.bigint.BigInt.is_zero(h) {
+        if std.bigint.BigInt.is_zero(r_val) {
+            return ec_double(a_pt, p)
+        }
+        return ec_infinity()
+    }
+    let h2 = mod_mul(h, h, p)
+    let h3 = mod_mul(h, h2, p)
+    let x3 = mod_sub(mod_sub(mod_mul(r_val, r_val, p), h3, p),
+        mod_mul(bi(2), mod_mul(u1, h2, p), p), p)
+    let y3 = mod_sub(
+        mod_mul(r_val, mod_sub(mod_mul(u1, h2, p), x3, p), p),
+        mod_mul(s1, h3, p), p)
+    let z3 = mod_mul(h, mod_mul(a_pt[2], b_pt[2], p), p)
+    [x3, y3, z3]
+}
+
+priv fn ec_scalar_mul(
+    scalar: Vec<u8>,
+    qx: std.bigint.BigInt,
+    qy: std.bigint.BigInt,
+    p: std.bigint.BigInt,
+) -> Vec<std.bigint.BigInt> {
+    // Double-and-add over at most 66 scalar bytes (one
+    // coordinate); longer input is refused as infinity, which
+    // the caller treats as verification failure.
+    if scalar.len() > 66 { return ec_infinity() }
+    let result = ec_infinity()
+    for byte in scalar {
+        let bit: u64 = 7
+        loop {
+            result = ec_double(result, p)
+            if ((byte.to_u64() >> bit) & 1) == 1 {
+                result = ec_add_mixed(result, qx, qy, p)
+            }
+            if bit == 0 { break }
+            bit = bit - 1
+        }
+    }
+    result
+}
+
+// Verify an ecdsa-sha2-nistp256/384/521 signature blob over data
+// with a parsed ECDSA host key (RFC 5656: SHA-256/384/512 paired
+// with the curve). The point is re-checked on-curve and r/s
+// re-checked against the order here, not only in the parsers.
+pub fn verify_ecdsa_signature(key: HostKey, sig: Signature, data: Vec<u8>) -> bool {
+    if key.algorithm != "ecdsa-sha2-nistp256"
+        && key.algorithm != "ecdsa-sha2-nistp384"
+        && key.algorithm != "ecdsa-sha2-nistp521" {
+        return false
+    }
+    if sig.algorithm != key.algorithm { return false }
+    let curve = key.algorithm[11..key.algorithm.len()].clone()
+    if key.ecdsa_curve != curve { return false }
+    let coord = ec_coord_len(curve)
+    if coord == 0 { return false }
+    if !ecdsa_point_valid(curve, key.ecdsa_point) { return false }
+    match validate_ecdsa_signature(curve, sig.signature) {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    let inner = reader_new(sig.signature)
+    let r_bytes = match inner.mpint_raw() {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let s_bytes = match inner.mpint_raw() {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    match inner.expect_end() { .Ok(_) => {}, .Err(_) => return false }
+    let params = curve_params(curve)
+    let generator = curve_generator(curve)
+    if params.len() != 3 || generator.len() != 2 { return false }
+    let p_val = match bigint_from_bytes(params[0].clone()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let order = match bigint_from_bytes(params[2].clone()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let gx = match bigint_from_bytes(generator[0].clone()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let gy = match bigint_from_bytes(generator[1].clone()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let qx = match bigint_from_bytes(
+        key.ecdsa_point.slice(1, 1 + coord)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let qy = match bigint_from_bytes(
+        key.ecdsa_point.slice(1 + coord, key.ecdsa_point.len())) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let r_val = match bigint_from_bytes(r_bytes) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let s_val = match bigint_from_bytes(s_bytes) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let digest = Vec.new<u8>()
+    if curve == "nistp256" {
+        digest = vec_of_32(std.crypto.sha256(data))
+    } else if curve == "nistp384" {
+        for b in std.crypto.sha384(data) { digest.push(b) }
+    } else {
+        // SHA-512 output (512 bits) is shorter than the P-521
+        // order, so FIPS 186-4 leftmost-bits truncation is a
+        // no-op here; for P-256/P-384 the digest length equals
+        // the order length exactly.
+        for b in std.crypto.sha512(data) { digest.push(b) }
+    }
+    let z_val = match bigint_from_bytes(digest) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let w = mod_inv_prime(s_val, order, coord)
+    if std.bigint.BigInt.is_zero(w) { return false }
+    let u1 = mod_mul(z_val, w, order)
+    let u2 = mod_mul(r_val, w, order)
+    let u1_bytes = bigint_to_bytes(u1, coord)
+    let u2_bytes = bigint_to_bytes(u2, coord)
+    if u1_bytes.len() != coord || u2_bytes.len() != coord {
+        return false
+    }
+    let pt = ec_add(
+        ec_scalar_mul(u1_bytes, gx, gy, p_val),
+        ec_scalar_mul(u2_bytes, qx, qy, p_val),
+        p_val)
+    if std.bigint.BigInt.is_zero(pt[2]) { return false }
+    let z_inv = mod_inv_prime(pt[2], p_val, coord)
+    if std.bigint.BigInt.is_zero(z_inv) { return false }
+    let x_val = mod_mul(pt[0], mod_mul(z_inv, z_inv, p_val), p_val)
+    mod_norm(x_val, order) == r_val
 }
 
 // ---------- fingerprints ----------
@@ -261,6 +1333,9 @@ pub fn split_fields(line: str) -> Result<Vec<str>, str> {
     loop {
         if i >= line.len() { break }
         let b = line.byte(i)
+        if (b < 32 && b != 9) || b == 127 {
+            return .Err("control character in trust-file line")
+        }
         if in_quotes {
             buf.push_byte(b)
             if b == 92 && i + 1 < line.len() {
@@ -275,7 +1350,11 @@ pub fn split_fields(line: str) -> Result<Vec<str>, str> {
             in_quotes = true
         } else if b == 32 || b == 9 {
             if in_field {
-                fields.push(buf.to_str() ?? "")
+                let field = match try buf.to_str() {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err("trust-file field is not valid utf-8"),
+                }
+                fields.push(field)
                 buf = std.bytes.Bytes.new()
                 in_field = false
             }
@@ -286,25 +1365,36 @@ pub fn split_fields(line: str) -> Result<Vec<str>, str> {
         i = i + 1
     }
     if in_quotes { return .Err("unterminated quote in line") }
-    if in_field { fields.push(buf.to_str() ?? "") }
+    if in_field {
+        let field = match try buf.to_str() {
+            .Ok(v) => v,
+            .Err(_) => return .Err("trust-file field is not valid utf-8"),
+        }
+        fields.push(field)
+    }
     .Ok(fields)
 }
 
 priv fn join_fields(fields: Vec<str>, start: u64) -> str {
-    let buf = std.bytes.Bytes.new()
+    let out = "".clone()
     let i = start
     loop {
         if i >= fields.len() { break }
-        if i > start { buf.push_byte(32) }
-        buf.push_str(fields[i])
+        if i > start { out = "${out} ${fields[i]}" } else { out = fields[i].clone() }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    out
 }
 
 priv fn check_blob_type(key_type: str, blob: Vec<u8>) -> Result<HostKey, str> {
     let key = match parse_host_key(blob) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    if key.algorithm != key_type {
+    // rsa-sha2-* may appear as a key-type field for an ssh-rsa
+    // blob; the blob itself must still say ssh-rsa (parse_host_key
+    // refuses an rsa-sha2 blob).
+    let type_ok = key.algorithm == key_type
+        || (key.algorithm == "ssh-rsa"
+            && (key_type == "rsa-sha2-256" || key_type == "rsa-sha2-512"))
+    if !type_ok {
         return .Err("key blob algorithm disagrees with key-type field")
     }
     .Ok(key)
@@ -339,15 +1429,29 @@ priv fn valid_host_pattern(pattern: str) -> bool {
         }
         if !found || close < 2 { return false }
         if close + 2 >= p.len() || p.byte(close + 1) != 58 { return false }
+        let host_part = p[1..close].clone()
+        let h: u64 = 0
+        loop {
+            if h >= host_part.len() { break }
+            let hb = host_part.byte(h)
+            if hb < 33 || hb > 126 || hb == 44 || hb == 91 || hb == 93 {
+                return false
+            }
+            h = h + 1
+        }
         let port_text = p[close + 2..p.len()].clone()
+        if port_text.len() > 5 { return false }
+        if port_text.len() > 1 && port_text.byte(0) == 48 { return false }
+        let port: u64 = 0
         let j: u64 = 0
         loop {
             if j >= port_text.len() { break }
             let b = port_text.byte(j)
             if b < 48 || b > 57 { return false }
+            port = port * 10 + (b - 48).to_u64()
             j = j + 1
         }
-        return true
+        return port >= 1 && port <= 65535
     }
     let k: u64 = 0
     loop {
@@ -376,7 +1480,13 @@ pub fn parse_known_hosts_line(line: str) -> Result<KnownHost, str> {
     if fields.len() < idx + 3 { return .Err("known_hosts line has too few fields") }
     let hosts = fields[idx].clone()
     let key_type = fields[idx + 1].clone()
-    if !is_key_type(key_type) { return .Err("known_hosts key type is not recognised") }
+    if !is_key_type(key_type)
+        && key_type != "rsa-sha2-256" && key_type != "rsa-sha2-512" {
+        return .Err("known_hosts key type is not recognised")
+    }
+    if marker == "@cert-authority" && is_certificate_algorithm(key_type) {
+        return .Err("@cert-authority entry must carry the plain CA key, not a certificate")
+    }
     let blob = match b64_decode(fields[idx + 2]) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -484,12 +1594,24 @@ pub fn lower_ascii(s: str) -> str {
         buf.push_byte(lower_byte(s.byte(i)))
         i = i + 1
     }
-    buf.to_str() ?? ""
+    // Byte-preserving apart from A-Z, so the decode cannot fail;
+    // the Err arm returns the input unchanged rather than an empty
+    // string a comparison could mistake for a match.
+    match try buf.to_str() {
+        .Ok(v) => v,
+        .Err(_) => s.clone(),
+    }
 }
 
 // One pattern against a host and port. A plain pattern matches only
 // the default port 22; a [host]:port pattern matches only that port.
+// Patterns are re-validated here, not just in the parser: the struct
+// fields are pub, so a hand-built entry must not be able to smuggle
+// "[host]X443" (port 43 by slicing) or a non-ASCII pattern whose
+// byte offsets cut a UTF-8 character in half.
 priv fn pattern_matches(pattern: str, host: str, port: u64) -> bool {
+    if port < 1 || port > 65535 { return false }
+    if !valid_host_pattern(pattern) { return false }
     if pattern.starts_with("[") {
         let close: u64 = 0
         let i: u64 = 1
@@ -499,6 +1621,8 @@ priv fn pattern_matches(pattern: str, host: str, port: u64) -> bool {
             i = i + 1
         }
         if close == 0 { return false }
+        // valid_host_pattern has established pattern[close+1] is ':'
+        // and the rest is a decimal port in range, all ASCII.
         let host_part = pattern[1..close].clone()
         let port_part = pattern[close + 2..pattern.len()].clone()
         let want_port = std.num.parse_u64(port_part) ?? 0
@@ -508,7 +1632,23 @@ priv fn pattern_matches(pattern: str, host: str, port: u64) -> bool {
     port == 22 && glob_match(pattern, host)
 }
 
+priv fn valid_host_name(host: str) -> bool {
+    if host.is_empty() || host.len() > 255 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= host.len() { break }
+        let b = host.byte(i)
+        if b < 33 || b > 126 || b == 44 || b == 91 || b == 93 || b == 42
+            || b == 63 || b == 33 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
 pub fn known_host_matches(entry: KnownHost, host: str, port: u64) -> bool {
+    if !valid_host_name(host) || port < 1 || port > 65535 { return false }
     if entry.hashed {
         let name = lower_ascii(host)
         let candidate = if port == 22 { name } else { "[${name}]:${port}" }
@@ -536,44 +1676,103 @@ pub enum HostKeyVerdict {
     CertAuthority
 }
 
-// Decides what a known_hosts set says about a presented host key.
-// Revocation wins over every other signal for the same key. A plain
-// entry for the host carrying a different key is Mismatch (the key
-// changed), which callers must treat differently from Unknown (first
-// contact). CertAuthority means a @cert-authority entry covers this
-// host and the presented key is a certificate (or the CA key itself);
-// validating the certificate against that authority is the caller's
-// next step, not something this verdict asserts.
-pub fn verify_host_key(
+priv fn underlying_plain_blob(cert: Certificate) -> Vec<u8> {
+    // The plain blob for the key inside a certificate, where a
+    // builder exists; empty when it cannot be reconstructed.
+    let base = cert_base_algorithm(cert.algorithm)
+    if base == "ssh-ed25519" {
+        return match build_host_key_ed25519(cert.key.ed25519_key) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+    }
+    if base == "ssh-rsa" {
+        return match build_host_key_rsa(cert.key.rsa_e, cert.key.rsa_n) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+    }
+    if cert.key.ecdsa_curve != "" && base.starts_with("ecdsa-") {
+        return match build_host_key_ecdsa(cert.key.ecdsa_curve, cert.key.ecdsa_point) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+    }
+    Vec.new<u8>()
+}
+
+// Decides what a known_hosts set says about a presented host key at
+// time `now` (unix seconds; needed to check certificate validity).
+// Revocation wins over every other signal, including revocation of
+// the CA that signed a presented certificate. A plain entry for the
+// host carrying a different key is Mismatch and wins over a
+// certificate: a key-change alarm is never swallowed by a
+// @cert-authority line. CertAuthority is returned only for a
+// certificate that verify_host_certificate accepts in full (host
+// type, principal, validity window, CA signature) under a matching
+// @cert-authority entry -- never for a blob that merely names a
+// certificate algorithm, and never for the CA key presented plainly.
+pub fn verify_host_key_at(
     entries: Vec<KnownHost>,
     host: str,
     port: u64,
     key_blob: Vec<u8>,
+    now: u64,
 ) -> Result<HostKeyVerdict, str> {
+    if !valid_host_name(host) { return .Err("invalid host name") }
+    if port < 1 || port > 65535 { return .Err("invalid port") }
     let presented = match parse_host_key(key_blob) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
+    let cert = match parse_certificate(key_blob) {
+        .Ok(v) => v,
+        .Err(_) => Certificate {
+            algorithm: "".clone(),
+            blob: Vec.new<u8>(),
+            key: presented.clone(),
+            serial: 0,
+            cert_type: 0,
+            key_id: "".clone(),
+            principals: Vec.new<str>(),
+            valid_after: 0,
+            valid_before: 0,
+            critical_options: Vec.new<str>(),
+            extensions: Vec.new<str>(),
+            signature_key_blob: Vec.new<u8>(),
+            signature_blob: Vec.new<u8>(),
+            signed_bytes: Vec.new<u8>(),
+        },
+    }
+    let is_cert = is_certificate_algorithm(presented.algorithm)
+    let underlying = if is_cert {
+        underlying_plain_blob(cert)
+    } else {
+        Vec.new<u8>()
+    }
     for entry in entries {
-        if entry.marker == "@revoked"
-            && known_host_matches(entry, host, port)
-            && bytes_equal(entry.key_blob, key_blob) {
-            return .Ok(.Revoked)
+        if entry.marker == "@revoked" && known_host_matches(entry, host, port) {
+            if bytes_equal(entry.key_blob, key_blob) {
+                return .Ok(.Revoked)
+            }
+            if is_cert && bytes_equal(entry.key_blob, cert.signature_key_blob) {
+                return .Ok(.Revoked)
+            }
+            if is_cert && !underlying.is_empty()
+                && bytes_equal(entry.key_blob, underlying) {
+                return .Ok(.Revoked)
+            }
         }
     }
     for entry in entries {
-        if entry.marker.is_empty()
-            && known_host_matches(entry, host, port)
-            && bytes_equal(entry.key_blob, key_blob) {
-            return .Ok(.Match)
-        }
-    }
-    for entry in entries {
-        if entry.marker == "@cert-authority"
-            && known_host_matches(entry, host, port)
-            && (bytes_equal(entry.key_blob, key_blob)
-                || is_certificate_algorithm(presented.algorithm)) {
-            return .Ok(.CertAuthority)
+        if entry.marker.is_empty() && known_host_matches(entry, host, port) {
+            if bytes_equal(entry.key_blob, key_blob) {
+                return .Ok(.Match)
+            }
+            if is_cert && !underlying.is_empty()
+                && bytes_equal(entry.key_blob, underlying) {
+                return .Ok(.Match)
+            }
         }
     }
     for entry in entries {
@@ -581,7 +1780,29 @@ pub fn verify_host_key(
             return .Ok(.Mismatch)
         }
     }
+    if is_cert {
+        for entry in entries {
+            if entry.marker == "@cert-authority"
+                && known_host_matches(entry, host, port)
+                && verify_host_certificate(cert, entry.key_blob, host, now) {
+                return .Ok(.CertAuthority)
+            }
+        }
+    }
     .Ok(.Unknown)
+}
+
+// Without a clock a certificate's validity window cannot be
+// checked, so this form fails closed for certificates: it never
+// returns CertAuthority. Callers presenting certificates must use
+// verify_host_key_at with the current time.
+pub fn verify_host_key(
+    entries: Vec<KnownHost>,
+    host: str,
+    port: u64,
+    key_blob: Vec<u8>,
+) -> Result<HostKeyVerdict, str> {
+    verify_host_key_at(entries, host, port, key_blob, 0)
 }
 
 // ---------- authorized_keys ----------
@@ -593,43 +1814,142 @@ pub struct AuthorizedKey {
     pub comment: str
 }
 
-// A line is: [options] keytype base64 [comment]. Options are present
-// when the first field is not a key type; they may contain quoted
-// strings with spaces, which split_fields keeps together. The
-// options text is returned verbatim for the caller to interpret —
-// interpreting restriction options is an authorisation decision, and
-// unknown options must be refused there, never ignored here silently
-// by dropping them.
+// A line is: [options] keytype base64 [comment]. Options, when
+// present, are exactly the first field: comma-separated, validated
+// against the known OpenSSH option names, with quoted strings kept
+// together by split_fields. The options text is returned verbatim
+// for the caller to enforce; unknown options are refused here so
+// they cannot be ignored silently downstream.
+priv fn valid_authorized_option(option: str) -> bool {
+    // One comma-separated option: a known flag, or name="value" /
+    // name=value with a known name. Unknown options are refused
+    // here rather than returned for a caller to ignore.
+    let eq: i64 = 0 - 1
+    let i: u64 = 0
+    loop {
+        if i >= option.len() { break }
+        if option.byte(i) == 61 { eq = i.to_i64(); break }
+        i = i + 1
+    }
+    if eq < 0 {
+        return option == "cert-authority" || option == "clear"
+            || option == "no-agent-forwarding" || option == "no-port-forwarding"
+            || option == "no-pty" || option == "no-touch-required"
+            || option == "no-user-rc" || option == "no-X11-forwarding"
+            || option == "restrict" || option == "verify-required"
+            || option == "touch-required" || option == "pty"
+            || option == "port-forwarding" || option == "agent-forwarding"
+            || option == "X11-forwarding" || option == "user-rc"
+    }
+    let name = option[0..eq.to_u64()].clone()
+    let value = option[eq.to_u64() + 1..option.len()].clone()
+    let known = name == "command" || name == "environment"
+        || name == "expiry-time" || name == "from"
+        || name == "permitlisten" || name == "permitopen"
+        || name == "principals" || name == "tunnel"
+    if !known || value.is_empty() { return false }
+    if value.starts_with("\"") {
+        if value.len() < 2 || !value.ends_with("\"") { return false }
+    } else {
+        // Unquoted values may not contain spaces or quotes; the
+        // field splitter has already kept quoted stretches whole.
+        let j: u64 = 0
+        loop {
+            if j >= value.len() { break }
+            let b = value.byte(j)
+            if b < 33 || b > 126 || b == 34 { return false }
+            j = j + 1
+        }
+    }
+    true
+}
+
+priv fn valid_authorized_options(options: str) -> bool {
+    if options.is_empty() { return false }
+    // Split on commas that are not inside double quotes.
+    let parts = Vec.new<str>()
+    let buf = std.bytes.Bytes.new()
+    let in_quotes = false
+    let i: u64 = 0
+    loop {
+        if i >= options.len() { break }
+        let b = options.byte(i)
+        if in_quotes {
+            buf.push_byte(b)
+            if b == 92 && i + 1 < options.len() {
+                buf.push_byte(options.byte(i + 1))
+                i = i + 1
+            } else if b == 34 {
+                in_quotes = false
+            }
+        } else if b == 34 {
+            buf.push_byte(b)
+            in_quotes = true
+        } else if b == 44 {
+            let part = match try buf.to_str() {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            parts.push(part)
+            buf = std.bytes.Bytes.new()
+        } else if b == 32 || b == 9 {
+            return false
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    if in_quotes { return false }
+    let last = match try buf.to_str() {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    parts.push(last)
+    for part in parts {
+        if !valid_authorized_option(part) { return false }
+    }
+    true
+}
+
 pub fn parse_authorized_keys_line(line: str) -> Result<AuthorizedKey, str> {
     let fields = match split_fields(line.trim()) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let key_at: i64 = 0 - 1
-    let i: u64 = 0
-    loop {
-        if i >= fields.len() { break }
-        if is_key_type(fields[i]) { key_at = i.to_i64(); break }
-        i = i + 1
+    if fields.len() < 2 {
+        return .Err("authorized_keys line has too few fields")
     }
-    if key_at < 0 { return .Err("authorized_keys line has no key type") }
-    let k = key_at.to_u64()
-    if fields.len() < k + 2 { return .Err("authorized_keys line has no key material") }
+    // Grammar: [options] keytype base64 [comment], where options
+    // is exactly one field. The key type is therefore field 0 or
+    // field 1, never a later field an option value smuggled in
+    // (command=echo ssh-rsaXYZ ... is refused, not reinterpreted).
+    let k: u64 = 0
+    let options = "".clone()
+    if is_key_type(fields[0])
+        || fields[0] == "rsa-sha2-256" || fields[0] == "rsa-sha2-512" {
+        k = 0
+    } else {
+        if !valid_authorized_options(fields[0]) {
+            return .Err("authorized_keys options field is not valid options")
+        }
+        options = fields[0].clone()
+        k = 1
+        if fields.len() < 3 {
+            return .Err("authorized_keys line has no key material")
+        }
+        if !is_key_type(fields[1])
+            && fields[1] != "rsa-sha2-256" && fields[1] != "rsa-sha2-512" {
+            return .Err("authorized_keys key type is not recognised")
+        }
+    }
     let key_type = fields[k].clone()
     let blob = match b64_decode(fields[k + 1]) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
     match check_blob_type(key_type, blob) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-    let options = Vec.new<str>()
-    let j: u64 = 0
-    loop {
-        if j >= k { break }
-        options.push(fields[j].clone())
-        j = j + 1
-    }
     .Ok(AuthorizedKey {
-        options: join_fields(options, 0),
+        options: options,
         key_type: key_type,
         key_blob: blob,
         comment: join_fields(fields, k + 2),

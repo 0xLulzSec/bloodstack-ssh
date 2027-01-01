@@ -66,8 +66,38 @@ pub fn parse_kexinit(payload: Vec<u8>) -> Result<KexInit, str> {
     if enc_c2s.is_empty() || enc_s2c.is_empty() {
         return .Err("KEXINIT offers no encryption algorithms")
     }
-    if mac_c2s.is_empty() || mac_s2c.is_empty() {
-        return .Err("KEXINIT offers no MAC algorithms")
+    // Empty MAC lists are legal when the peer offers only AEAD
+    // ciphers (implicit MAC); negotiate refuses the combination
+    // of a non-AEAD cipher with no common MAC.
+    let real_kex = false
+    for name in kex {
+        if name != "kex-strict-c-v00@openssh.com"
+            && name != "kex-strict-s-v00@openssh.com" {
+            real_kex = true
+        }
+    }
+    if !real_kex {
+        return .Err("KEXINIT offers no key-exchange algorithms")
+    }
+    let all_lists = [
+        kex.clone(), host_key.clone(), enc_c2s.clone(), enc_s2c.clone(),
+        mac_c2s.clone(), mac_s2c.clone(), comp_c2s.clone(), comp_s2c.clone(),
+        lang_c2s.clone(), lang_s2c.clone(),
+    ]
+    for list in all_lists {
+        let i: u64 = 0
+        loop {
+            if i >= list.len() { break }
+            let j = i + 1
+            loop {
+                if j >= list.len() { break }
+                if list[i] == list[j] {
+                    return .Err("KEXINIT name-list contains a duplicate")
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
     }
     if comp_c2s.is_empty() || comp_s2c.is_empty() {
         return .Err("KEXINIT offers no compression algorithms")
@@ -90,6 +120,9 @@ pub fn parse_kexinit(payload: Vec<u8>) -> Result<KexInit, str> {
 
 pub fn build_kexinit(k: KexInit) -> Result<Vec<u8>, str> {
     if k.cookie.len() != 16 { return .Err("KEXINIT cookie must be 16 bytes") }
+    // Our own offer is held to the same floor as negotiation: a
+    // weak algorithm cannot even be serialised as an offer.
+    match validate_kexinit_offer(k) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     let out = put_u8(Vec.new<u8>(), MSG_KEXINIT)
     out = put_bytes(out, k.cookie)
     let lists = [
@@ -108,6 +141,111 @@ pub fn build_kexinit(k: KexInit) -> Result<Vec<u8>, str> {
     out = put_boolean(out, k.first_kex_packet_follows)
     out = put_u32(out, 0)
     .Ok(out)
+}
+
+// ---------- algorithm allowlists (negotiation floor) ----------
+// Negotiation never selects outside these lists, however the
+// KexInit structs were built: a peer (or a config file) offering
+// only diffie-hellman-group1-sha1 / arcfour / hmac-md5 / none
+// gets an error, not a downgrade. Compression is "none" only:
+// this package implements no compression, and pre-auth zlib is a
+// historical attack surface.
+pub fn is_allowed_kex(name: str) -> bool {
+    name == "curve25519-sha256" || name == "curve25519-sha256@libssh.org"
+        || name == "sntrup761x25519-sha512@openssh.com"
+        || name == "mlkem768x25519-sha256"
+        || name == "ecdh-sha2-nistp256" || name == "ecdh-sha2-nistp384"
+        || name == "ecdh-sha2-nistp521"
+        || name == "diffie-hellman-group14-sha256"
+        || name == "diffie-hellman-group16-sha512"
+        || name == "diffie-hellman-group18-sha512"
+}
+
+pub fn is_allowed_host_key_algorithm(name: str) -> bool {
+    name == "ssh-ed25519" || name == "rsa-sha2-512" || name == "rsa-sha2-256"
+        || name == "ecdsa-sha2-nistp256" || name == "ecdsa-sha2-nistp384"
+        || name == "ecdsa-sha2-nistp521"
+        || name == "sk-ssh-ed25519@openssh.com"
+        || name == "sk-ecdsa-sha2-nistp256@openssh.com"
+        || is_certificate_algorithm(name)
+}
+
+pub fn is_allowed_encryption(name: str) -> bool {
+    name == "chacha20-poly1305@openssh.com"
+        || name == "aes256-gcm@openssh.com" || name == "aes128-gcm@openssh.com"
+        || name == "aes256-ctr" || name == "aes192-ctr" || name == "aes128-ctr"
+}
+
+pub fn is_allowed_mac(name: str) -> bool {
+    name == "hmac-sha2-256" || name == "hmac-sha2-512"
+        || name == "hmac-sha2-256-etm@openssh.com"
+        || name == "hmac-sha2-512-etm@openssh.com"
+        || name == "umac-128-etm@openssh.com"
+}
+
+pub fn is_allowed_compression(name: str) -> bool {
+    name == "none"
+}
+
+priv fn validate_kexinit_offer(k: KexInit) -> Result<u64, str> {
+    let strict_c = name_list_contains(k.kex_algorithms, "kex-strict-c-v00@openssh.com")
+    let strict_s = name_list_contains(k.kex_algorithms, "kex-strict-s-v00@openssh.com")
+    if strict_c && strict_s {
+        return .Err("KEXINIT carries both strict-kex markers")
+    }
+    let real_kex = false
+    for name in k.kex_algorithms {
+        if name == "kex-strict-c-v00@openssh.com"
+            || name == "kex-strict-s-v00@openssh.com" {
+            continue
+        }
+        if !is_allowed_kex(name) {
+            return .Err("KEXINIT offers a disallowed key-exchange algorithm")
+        }
+        real_kex = true
+    }
+    if !real_kex { return .Err("KEXINIT offers no key-exchange algorithms") }
+    if k.host_key_algorithms.is_empty()
+        || k.encryption_c2s.is_empty() || k.encryption_s2c.is_empty()
+        || k.compression_c2s.is_empty() || k.compression_s2c.is_empty() {
+        return .Err("KEXINIT offers an empty algorithm category")
+    }
+    for name in k.host_key_algorithms {
+        if !is_allowed_host_key_algorithm(name) {
+            return .Err("KEXINIT offers a disallowed host-key algorithm")
+        }
+    }
+    for name in k.encryption_c2s {
+        if !is_allowed_encryption(name) {
+            return .Err("KEXINIT offers a disallowed encryption algorithm")
+        }
+    }
+    for name in k.encryption_s2c {
+        if !is_allowed_encryption(name) {
+            return .Err("KEXINIT offers a disallowed encryption algorithm")
+        }
+    }
+    for name in k.mac_c2s {
+        if !is_allowed_mac(name) {
+            return .Err("KEXINIT offers a disallowed MAC algorithm")
+        }
+    }
+    for name in k.mac_s2c {
+        if !is_allowed_mac(name) {
+            return .Err("KEXINIT offers a disallowed MAC algorithm")
+        }
+    }
+    for name in k.compression_c2s {
+        if !is_allowed_compression(name) {
+            return .Err("KEXINIT offers a disallowed compression algorithm")
+        }
+    }
+    for name in k.compression_s2c {
+        if !is_allowed_compression(name) {
+            return .Err("KEXINIT offers a disallowed compression algorithm")
+        }
+    }
+    .Ok(1)
 }
 
 // The algorithm profile this package targets (see DESIGN.md): modern,
@@ -134,9 +272,64 @@ pub fn default_kexinit(cookie: Vec<u8>) -> KexInit {
     }
 }
 
-pub fn offers_strict_kex(k: KexInit) -> bool {
+// Strict kex (Terrapin countermeasure) markers are directional:
+// kex-strict-c- is the client's signal, kex-strict-s- the server's.
+// Accepting either marker from either side would let a peer claim
+// the countermeasure without committing to it, so the side is part
+// of the API and negotiate refuses a wrong-side marker outright.
+pub fn offers_strict_kex_as_client(k: KexInit) -> bool {
     name_list_contains(k.kex_algorithms, "kex-strict-c-v00@openssh.com")
-        || name_list_contains(k.kex_algorithms, "kex-strict-s-v00@openssh.com")
+}
+
+pub fn offers_strict_kex_as_server(k: KexInit) -> bool {
+    name_list_contains(k.kex_algorithms, "kex-strict-s-v00@openssh.com")
+}
+
+pub fn strict_kex_active(client: KexInit, server: KexInit) -> bool {
+    offers_strict_kex_as_client(client) && offers_strict_kex_as_server(server)
+}
+
+// During the initial key exchange under strict kex, only KEXINIT,
+// NEWKEYS and key-exchange-method messages (30..49) may appear;
+// anything else (IGNORE, DEBUG, UNIMPLEMENTED, service requests)
+// is the prefix-truncation surface and must abort the connection.
+pub fn strict_kex_message_allowed(initial_kex: bool, msg_type: u64) -> bool {
+    if !initial_kex { return true }
+    msg_type == MSG_KEXINIT || msg_type == MSG_NEWKEYS
+        || (msg_type >= 30 && msg_type <= 49)
+}
+
+pub struct StrictKexGuard {
+    pub active: bool
+    pub initial_kex: bool
+    pub sequence: u64
+}
+
+pub fn strict_kex_guard(client: KexInit, server: KexInit) -> StrictKexGuard {
+    StrictKexGuard {
+        active: strict_kex_active(client, server),
+        initial_kex: true,
+        sequence: 0,
+    }
+}
+
+// Feed every received message type, in order. Returns the sequence
+// number the next packet must carry: under strict kex it resets to
+// zero after the initial NEWKEYS; an extraneous message during the
+// initial exchange is an error the caller must abort on.
+pub fn StrictKexGuard.observe(
+    mut guard: StrictKexGuard,
+    msg_type: u64,
+) -> Result<u64, str> {
+    if guard.active && !strict_kex_message_allowed(guard.initial_kex, msg_type) {
+        return .Err("extraneous message during strict initial key exchange")
+    }
+    guard.sequence = guard.sequence + 1
+    if guard.initial_kex && msg_type == MSG_NEWKEYS {
+        guard.initial_kex = false
+        if guard.active { guard.sequence = 0 }
+    }
+    .Ok(guard.sequence)
 }
 
 // ---------- negotiation (RFC 4253 section 7.1) ----------
@@ -157,11 +350,30 @@ pub struct Negotiated {
 // The chosen algorithm in each category is the first algorithm on the
 // client's list that also appears on the server's list. Languages are
 // the one category allowed to negotiate to "none" (empty string).
-priv fn choose(client: Vec<str>, server: Vec<str>, category: str) -> Result<str, str> {
+priv fn algorithm_allowed(kind: u64, name: str) -> bool {
+    if kind == 0 { return is_allowed_kex(name) }
+    if kind == 1 { return is_allowed_host_key_algorithm(name) }
+    if kind == 2 { return is_allowed_encryption(name) }
+    if kind == 3 { return is_allowed_mac(name) }
+    is_allowed_compression(name)
+}
+
+// First client algorithm that is both offered by the server and
+// above the security floor. A weak algorithm listed first is
+// skipped in favour of a later strong one, never selected.
+priv fn choose(
+    client: Vec<str>,
+    server: Vec<str>,
+    category: str,
+    kind: u64,
+) -> Result<str, str> {
     for name in client {
-        if name_list_contains(server, name) { return .Ok(name.clone()) }
+        if algorithm_allowed(kind, name)
+            && name_list_contains(server, name) {
+            return .Ok(name.clone())
+        }
     }
-    .Err("no common algorithm for ${category}")
+    .Err("no common allowed algorithm for ${category}")
 }
 
 priv fn choose_language(client: Vec<str>, server: Vec<str>) -> str {
@@ -180,16 +392,24 @@ pub fn is_aead_cipher(name: str) -> bool {
         || name == "aes256-gcm@openssh.com"
 }
 
+// 0 for a cipher this package does not allow, so a caller cannot
+// frame packets for it by accident; encode/decode refuse block
+// sizes other than 8/16/32.
 pub fn cipher_block_size(name: str) -> u64 {
-    if name == "aes128-gcm@openssh.com" || name == "aes256-gcm@openssh.com"
-        || name.starts_with("aes") {
+    if name == "chacha20-poly1305@openssh.com" {
+        8
+    } else if is_allowed_encryption(name) {
         16
     } else {
-        8
+        0
     }
 }
 
 pub fn negotiate(client: KexInit, server: KexInit) -> Result<Negotiated, str> {
+    if offers_strict_kex_as_server(client)
+        || offers_strict_kex_as_client(server) {
+        return .Err("strict-kex marker sent by the wrong side")
+    }
     // Strict-kex markers ride in the kex list but are never the
     // negotiated key exchange; strip them before choosing.
     let client_kex = Vec.new<str>()
@@ -199,35 +419,35 @@ pub fn negotiate(client: KexInit, server: KexInit) -> Result<Negotiated, str> {
             client_kex.push(name.clone())
         }
     }
-    let kex = match choose(client_kex, server.kex_algorithms, "key exchange") {
+    let kex = match choose(client_kex, server.kex_algorithms, "key exchange", 0) {
         .Ok(v) => v, .Err(e) => return .Err(e),
     }
-    let host_key = match choose(client.host_key_algorithms, server.host_key_algorithms, "host key") {
+    let host_key = match choose(client.host_key_algorithms, server.host_key_algorithms, "host key", 1) {
         .Ok(v) => v, .Err(e) => return .Err(e),
     }
-    let enc_c2s = match choose(client.encryption_c2s, server.encryption_c2s, "encryption client-to-server") {
+    let enc_c2s = match choose(client.encryption_c2s, server.encryption_c2s, "encryption client-to-server", 2) {
         .Ok(v) => v, .Err(e) => return .Err(e),
     }
-    let enc_s2c = match choose(client.encryption_s2c, server.encryption_s2c, "encryption server-to-client") {
+    let enc_s2c = match choose(client.encryption_s2c, server.encryption_s2c, "encryption server-to-client", 2) {
         .Ok(v) => v, .Err(e) => return .Err(e),
     }
     // AEAD ciphers carry an implicit MAC: the negotiated MAC is
     // empty (never a separately keyed HMAC a caller might apply
     // on top, or demand from a peer that offers none for AEAD).
     let mac_c2s = if is_aead_cipher(enc_c2s) { "".clone() } else {
-        match choose(client.mac_c2s, server.mac_c2s, "MAC client-to-server") {
+        match choose(client.mac_c2s, server.mac_c2s, "MAC client-to-server", 3) {
             .Ok(v) => v, .Err(e) => return .Err(e),
         }
     }
     let mac_s2c = if is_aead_cipher(enc_s2c) { "".clone() } else {
-        match choose(client.mac_s2c, server.mac_s2c, "MAC server-to-client") {
+        match choose(client.mac_s2c, server.mac_s2c, "MAC server-to-client", 3) {
             .Ok(v) => v, .Err(e) => return .Err(e),
         }
     }
-    let comp_c2s = match choose(client.compression_c2s, server.compression_c2s, "compression client-to-server") {
+    let comp_c2s = match choose(client.compression_c2s, server.compression_c2s, "compression client-to-server", 4) {
         .Ok(v) => v, .Err(e) => return .Err(e),
     }
-    let comp_s2c = match choose(client.compression_s2c, server.compression_s2c, "compression server-to-client") {
+    let comp_s2c = match choose(client.compression_s2c, server.compression_s2c, "compression server-to-client", 4) {
         .Ok(v) => v, .Err(e) => return .Err(e),
     }
     .Ok(Negotiated {
@@ -244,13 +464,66 @@ pub fn negotiate(client: KexInit, server: KexInit) -> Result<Negotiated, str> {
     })
 }
 
+// Binds a presented host-key blob to the negotiated host-key
+// algorithm: the blob must parse and its algorithm must be the
+// negotiated one (an ssh-rsa blob for rsa-sha2-*, the exact
+// certificate name for a certificate). Without this a peer could
+// negotiate ssh-ed25519 and present any other key type.
+pub fn negotiated_host_key_matches(negotiated: Negotiated, blob: Vec<u8>) -> bool {
+    let key = match parse_host_key(blob) { .Ok(v) => v, .Err(_) => return false }
+    if key.algorithm == negotiated.host_key { return true }
+    key.algorithm == "ssh-rsa"
+        && (negotiated.host_key == "rsa-sha2-256"
+            || negotiated.host_key == "rsa-sha2-512")
+}
+
+pub fn negotiated_signature_matches(negotiated: Negotiated, blob: Vec<u8>) -> bool {
+    let sig = match parse_signature(blob) { .Ok(v) => v, .Err(_) => return false }
+    if negotiated.host_key == "rsa-sha2-256"
+        || negotiated.host_key == "rsa-sha2-512" {
+        return sig.algorithm == negotiated.host_key
+    }
+    if is_certificate_algorithm(negotiated.host_key) {
+        // The signature over the exchange hash uses the plain
+        // algorithm of the key inside the certificate.
+        let base = cert_base_algorithm(negotiated.host_key)
+        if base == "ssh-rsa" {
+            return sig.algorithm == "rsa-sha2-256"
+                || sig.algorithm == "rsa-sha2-512"
+        }
+        return sig.algorithm == base
+    }
+    sig.algorithm == negotiated.host_key
+}
+
 // ---------- curve25519 exchange messages (RFC 8731) ----------
 
 // SSH_MSG_KEX_ECDH_INIT: byte 30, string Q_C (32-byte ephemeral
 // public key). The scalar multiplication itself is a later stage;
 // this codec validates shape only.
+priv fn valid_curve25519_public(q: Vec<u8>) -> bool {
+    if q.len() != 32 { return false }
+    // Reject the all-zero (and other trivially small-order)
+    // encodings a peer could use to force a known shared secret;
+    // the full small-order check belongs with scalar multiplication.
+    let all_zero = true
+    for b in q { if b != 0 { all_zero = false } }
+    if all_zero { return false }
+    let rest_zero = true
+    let i: u64 = 1
+    loop {
+        if i >= 32 { break }
+        if q[i] != 0 { rest_zero = false }
+        i = i + 1
+    }
+    if rest_zero && q[0] <= 1 { return false }
+    true
+}
+
 pub fn build_kex_ecdh_init(q_c: Vec<u8>) -> Result<Vec<u8>, str> {
-    if q_c.len() != 32 { return .Err("curve25519 public key must be 32 bytes") }
+    if !valid_curve25519_public(q_c) {
+        return .Err("curve25519 public key is not a valid 32-byte point")
+    }
     .Ok(put_string_bytes(put_u8(Vec.new<u8>(), MSG_KEX_ECDH_INIT), q_c))
 }
 
@@ -260,7 +533,9 @@ pub fn parse_kex_ecdh_init(payload: Vec<u8>) -> Result<Vec<u8>, str> {
     if msg != MSG_KEX_ECDH_INIT { return .Err("payload is not SSH_MSG_KEX_ECDH_INIT") }
     let q_c = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
     match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
-    if q_c.len() != 32 { return .Err("curve25519 public key must be 32 bytes") }
+    if !valid_curve25519_public(q_c) {
+        return .Err("curve25519 public key is not a valid 32-byte point")
+    }
     .Ok(q_c)
 }
 
@@ -274,9 +549,17 @@ pub struct KexEcdhReply {
 // string signature blob. The blobs parse with parse_host_key and
 // parse_signature; the signature covers the exchange hash.
 pub fn build_kex_ecdh_reply(reply: KexEcdhReply) -> Result<Vec<u8>, str> {
-    if reply.q_s.len() != 32 { return .Err("curve25519 public key must be 32 bytes") }
-    if reply.host_key_blob.is_empty() { return .Err("host key blob is empty") }
-    if reply.signature_blob.is_empty() { return .Err("signature blob is empty") }
+    if !valid_curve25519_public(reply.q_s) {
+        return .Err("curve25519 public key is not a valid 32-byte point")
+    }
+    match parse_host_key(reply.host_key_blob) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match parse_signature(reply.signature_blob) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
     let out = put_u8(Vec.new<u8>(), MSG_KEX_ECDH_REPLY)
     out = put_string_bytes(out, reply.host_key_blob)
     out = put_string_bytes(out, reply.q_s)
@@ -292,9 +575,11 @@ pub fn parse_kex_ecdh_reply(payload: Vec<u8>) -> Result<KexEcdhReply, str> {
     let q_s = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
     let signature_blob = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
     match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
-    if host_key_blob.is_empty() { return .Err("host key blob is empty") }
-    if q_s.len() != 32 { return .Err("curve25519 public key must be 32 bytes") }
-    if signature_blob.is_empty() { return .Err("signature blob is empty") }
+    if !valid_curve25519_public(q_s) {
+        return .Err("curve25519 public key is not a valid 32-byte point")
+    }
+    match parse_host_key(host_key_blob) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match parse_signature(signature_blob) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     .Ok(KexEcdhReply {
         host_key_blob: host_key_blob,
         q_s: q_s,
@@ -329,16 +614,25 @@ pub fn parse_disconnect(payload: Vec<u8>) -> Result<Disconnect, str> {
     .Ok(Disconnect { reason_code: code, description: description, language: language })
 }
 
-pub fn build_disconnect(reason_code: u64, description: str) -> Vec<u8> {
+pub fn build_disconnect(
+    reason_code: u64,
+    description: str,
+) -> Result<Vec<u8>, str> {
     let out = put_u8(Vec.new<u8>(), MSG_DISCONNECT)
-    out = put_u32(out, reason_code)
+    out = match put_u32_checked(out, reason_code) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
     out = put_string_text(out, description)
     out = put_string_text(out, "")
-    out
+    .Ok(out)
 }
 
-pub fn build_service_request(service: str) -> Vec<u8> {
-    put_string_text(put_u8(Vec.new<u8>(), MSG_SERVICE_REQUEST), service)
+pub fn build_service_request(service: str) -> Result<Vec<u8>, str> {
+    if !valid_name(service) {
+        return .Err("invalid service name")
+    }
+    .Ok(put_string_text(put_u8(Vec.new<u8>(), MSG_SERVICE_REQUEST), service))
 }
 
 pub fn parse_service_accept(payload: Vec<u8>) -> Result<str, str> {
@@ -347,5 +641,6 @@ pub fn parse_service_accept(payload: Vec<u8>) -> Result<str, str> {
     if msg != MSG_SERVICE_ACCEPT { return .Err("payload is not SSH_MSG_SERVICE_ACCEPT") }
     let service = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
     match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if !valid_name(service) { return .Err("invalid service name") }
     .Ok(service)
 }

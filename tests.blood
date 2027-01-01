@@ -9,6 +9,8 @@ const ED_B64: str = "AAAAC3NzaC1lZDI1NTE5AAAAILDWZupKu68SRVARsBzOmYOtmyR/gyDImy5
 const ED_FP: str = "SHA256:n2pX2mTC8ezDSagUWH970eSULnh3R3jX8r4fqEHmOSw"
 const RSA_B64: str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQC9RZfwRnC2C3tItgvC3wrx8NVCfY4x0ok7NpQbRGDZEJW6wo9VQiLa5qOCVstpkL72TG6DCzjlRt+VB4dZ+jDbbMd0N3AANqdt/eJAXL4lKeUGmRsnuJIzuIyeAh0TdPd9ZwyuDYt1FVNkuzKTgDSaaxKmdE1bwNHelTcYUSIA/rS0CW0Y6ERRX+BDV+Qck09naiRKdUEmwFPdIyoPJui1yCu0DMx4hM/4wh0AS0MChUccNCjPLWwYXo4WUWh4UmL2OFTKtDgbidvOrGO9weoMtuAEyDdqMld5SE4EpAOljoDgZcv+qfavtV7fGK+rfHruVRJJDL2GzqH9XfBsKTPl"
 const RSA_FP: str = "SHA256:EbCQfH5frDfTmdTvDfuZrIkJ0JUxljE/ovQwp6xVk6U"
+const CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAICW+lZLT4YQ0EvZQDRgFwQyQ2QS2PfRyLa9pD6OXaTHGAAAAIGtCSD9xnzVsnCTJTT0KiVTLDM5EOeAYfihIWt5cJQ65AAAAAAAAACoAAAACAAAACGhvc3RrZXkxAAAAJQAAABBob3N0LmV4YW1wbGUuY29tAAAADSouZXhhbXBsZS5vcmcAAAAAXgvhAAAAAAB6QyuAAAAAAAAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACBPbr/gT/SqhMQL9RuVATHV1KszSAp85fxhlpfanIHuuwAAAFMAAAALc3NoLWVkMjU1MTkAAABAx6P/uk5wtPczTD7L+Pl+TslbYqdFN/DcBgGEXdLZDOx6PkUe4mOZ+XdnI8LfZGBgMGZOl6F7w1wIkbnZv/FnAA=="
+const CA_B64: str = "AAAAC3NzaC1lZDI1NTE5AAAAIE9uv+BP9KqExAv1G5UBMdXUqzNICnzl/GGWl9qcge67"
 const EC_B64: str = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFO2kCF2am+PUDumr44rTqq/HURdPDTaPV+bs0qBt2MgtM2uUNkaTeRe6ZNjepXbhfpBlruTujDsbxPPAzbDw2c="
 
 fn ok_bytes(move r: Result<Vec<u8>, str>) -> Vec<u8> {
@@ -21,9 +23,68 @@ fn ok_str(move r: Result<str, str>) -> str {
 
 fn ed_blob() -> Vec<u8> { ok_bytes(b64_decode(ED_B64)) }
 fn rsa_blob() -> Vec<u8> { ok_bytes(b64_decode(RSA_B64)) }
+fn cert_blob() -> Vec<u8> { ok_bytes(b64_decode(CERT_B64)) }
+fn ca_blob() -> Vec<u8> { ok_bytes(b64_decode(CA_B64)) }
+
+
+// RSA / ECDSA CA fixtures: host key is an Ed25519 key certified
+// as a host certificate (serial 42, principals host.example.com
+// and *.example.org, valid 2020-01-01..2030-01-01) by RSA-2048
+// and ECDSA P-256/P-384/P-521 CAs, generated with ssh-keygen -s
+// (the rsa-sha2-256 variant with -t rsa-sha2-256, serial 43,
+// principal host.example.com only).
+const RSA_CA_B64: str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQCrrdlivyUnOc/QQyfbgvjjYlzeig+Dr54bi64TDDz1YKFO1sBftK0YjQnuz7DxdRmEffD2V6W7bRelJaSATarPkC4dGpHoRn9O5YO1+uti3enu+qexvEv4vfAEvUqVEgkgR1gXIiJGyX8IxYGJtxp3vynf8UW2gePpHqSwAK7sbRdZDQrZg7yyGrBCLOsJBMWGJ5L1v/bWiolvh4n0Pc5UYCqimI8BdLiRVNiUf1siY7rUxeENUHMc/NanJHuzxUFRe1yqK7Sc6OjE6Tx91oLGsRDRspx1eO+Hf6kPq1lxDb8Bnrnez4ppDccCtnzVI7Ye5SqYYjEJfCAAK5d77jxd"
+const RSA_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIOQ9oQdpGjQNp6UN0rEr4dwR/ETQ7oBC2fVKYKT0dWDEAAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAACoAAAACAAAACGhvc3RrZXkxAAAAJQAAABBob3N0LmV4YW1wbGUuY29tAAAADSouZXhhbXBsZS5vcmcAAAAAXgvhAAAAAABw29iAAAAAAAAAAAAAAAAAAAABFwAAAAdzc2gtcnNhAAAAAwEAAQAAAQEAq63ZYr8lJznP0EMn24L442Jc3ooPg6+eG4uuEww89WChTtbAX7StGI0J7s+w8XUZhH3w9lelu20XpSWkgE2qz5AuHRqR6EZ/TuWDtfrrYt3p7vqnsbxL+L3wBL1KlRIJIEdYFyIiRsl/CMWBibcad78p3/FFtoHj6R6ksACu7G0XWQ0K2YO8shqwQizrCQTFhieS9b/21oqJb4eJ9D3OVGAqopiPAXS4kVTYlH9bImO61MXhDVBzHPzWpyR7s8VBUXtcqiu0nOjoxOk8fdaCxrEQ0bKcdXjvh3+pD6tZcQ2/AZ653s+KaQ3HArZ81SO2HuUqmGIxCXwgACuXe+48XQAAARQAAAAMcnNhLXNoYTItNTEyAAABAF8rQAUo2eRiiqdYXhuPHVlryEXWaooVcCN3OTuSZbS7Ptx7Tvu4wfjNRh9OeDVsU4GIAWySZjSCR+vLaWoCa1e5QdpncK0Yf4N89hPWPRAgDvwtcTYz/avL8gzOdpQOgQn6EY6VoEJ7Z27z943a7qrImqsRXNZXL2jU1x2fwNewCxjXIQvNEp24mpJW/0Ea5eQegyy6AYjoUoYCaayndmqd5iOrUaIMIt4Awn7Ud4xoKDjzr4QlNBAAxht7Xsod2TVVQ6XVh3NuMY5B4MmRL4DpYZEih6P4fSLT7kX8VNFYkmIzPuNkauFrPtoJ2Um8q46pKmn8sWgS7ode/4VbZU8="
+const RSA256_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIADBo2yxuXpnUo/3PWXRvn4/ea7RMpiGidWgMiQ2KW/+AAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAACsAAAACAAAACGhvc3RrZXkxAAAAFAAAABBob3N0LmV4YW1wbGUuY29tAAAAAF4L4QAAAAAAcNvYgAAAAAAAAAAAAAAAAAAAARcAAAAHc3NoLXJzYQAAAAMBAAEAAAEBAKut2WK/JSc5z9BDJ9uC+ONiXN6KD4OvnhuLrhMMPPVgoU7WwF+0rRiNCe7PsPF1GYR98PZXpbttF6UlpIBNqs+QLh0akehGf07lg7X662Ld6e76p7G8S/i98AS9SpUSCSBHWBciIkbJfwjFgYm3Gne/Kd/xRbaB4+kepLAAruxtF1kNCtmDvLIasEIs6wkExYYnkvW/9taKiW+HifQ9zlRgKqKYjwF0uJFU2JR/WyJjutTF4Q1Qcxz81qcke7PFQVF7XKortJzo6MTpPH3WgsaxENGynHV474d/qQ+rWXENvwGeud7PimkNxwK2fNUjth7lKphiMQl8IAArl3vuPF0AAAEUAAAADHJzYS1zaGEyLTI1NgAAAQCB8Ca7pHEo3P7mDIIrJArhyfDqzifYZKnqdwpZERfOKPbEePAKRl6SR++ggIGPM6i7ZADk8YYApOYJ9zuGhjChKH/4QKVGwvDD45PKCnWnbZrEaVTI4HLyCmvkWOfzWlGDinECPAEC3uHB8ayNhPn+Oac0igJA28dhbKCZnSs2J+foKHjOAgJ4cMepBFNuNCuMXk3cbJ6s2t0gQb/RdGgjee36IYZ54wtpz6x1/wdxNyEFAs1goORjBtCdjkR+nVfmMYXnyNyZpdtHq+IoB88NC8dq90nkdC/V4bij2mm++37rXFOy89DyMyYb+yj0DS5Utr22rqCt7JHZqzCyy8e/"
+const EC256_CA_B64: str = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFcv/KGyWEKXpjuxQdeAn0wLbhw9EpPjL2BCjuVePgUIJGlMkWQEc+48DJxP4k0iWMoe49VeJJvizd3US+cqXoE="
+const EC256_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIOb4wzX4I4jiaPiwYzcF2h5FmPuS8iRwbxu59EyBmvZPAAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAACoAAAACAAAACGhvc3RrZXkxAAAAJQAAABBob3N0LmV4YW1wbGUuY29tAAAADSouZXhhbXBsZS5vcmcAAAAAXgvhAAAAAABw29iAAAAAAAAAAAAAAAAAAAAAaAAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQRXL/yhslhCl6Y7sUHXgJ9MC24cPRKT4y9gQo7lXj4FCCRpTJFkBHPuPAycT+JNIljKHuPVXiSb4s3d1EvnKl6BAAAAZAAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAASQAAACB9n1FYYKBMZR9K7j8nElmBMMlLpI7ebjNvZeTKVwWV+AAAACEAvqcOcJ3c9G9PHl8MhGjdCMr4n23xMeMypxVEW3J2NI0="
+const EC384_CA_B64: str = "AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBPzCSb6dIvUlIDvGUDiScuTVV0AS1RBfqbN/8iPihbWZVt3yn+u66sXvTpvfiQ4Fd7gelXc5ZfcixqqSPMWb0iGrdQHfMy1xkM59fcux7epbBIRRQ14V+jCXQwWW1ZyZPQ=="
+const EC384_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIIPo4xqh2hOeZmCb6BalF0Ja0K/4PFpfnXtx4ZBlfyG/AAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAACoAAAACAAAACGhvc3RrZXkxAAAAJQAAABBob3N0LmV4YW1wbGUuY29tAAAADSouZXhhbXBsZS5vcmcAAAAAXgvhAAAAAABw29iAAAAAAAAAAAAAAAAAAAAAiAAAABNlY2RzYS1zaGEyLW5pc3RwMzg0AAAACG5pc3RwMzg0AAAAYQT8wkm+nSL1JSA7xlA4knLk1VdAEtUQX6mzf/Ij4oW1mVbd8p/ruurF706b34kOBXe4HpV3OWX3IsaqkjzFm9Ihq3UB3zMtcZDOfX3Lse3qWwSEUUNeFfowl0MFltWcmT0AAACFAAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAABqAAAAMQC+RERYVFjqZy2lqxhEXdir4kGz+A22ROBxkLD5ogjZXy0h5cn6lRYgBU9ih9XigdIAAAAxAMvJVP+tCtDateGY115KvMNoFcpceAzFoOALKwXNsNlwYhz+aa5vI0CDuQoCKFy9wQ=="
+const EC521_CA_B64: str = "AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBABtHHmJbUN/mivlfEk9iTUC9bg3rAGzxJtpUck9ML0DxvVORUae3WRoX2EV73WhT84PigRcZeZnkceuKq728w4UigH4T07349VWzmTabWSc7lxtmU5CJkCsfSfXivAD8qPI1hyYmXxFo+mmlYhVrxB1HHzHNXmpcJcF2eQg7QERy0vqqQ=="
+const EC521_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIP+PoTMUpvojkHa2nHn/3r5u6Z6t4Rh/xqYYUqMduoXKAAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAACoAAAACAAAACGhvc3RrZXkxAAAAJQAAABBob3N0LmV4YW1wbGUuY29tAAAADSouZXhhbXBsZS5vcmcAAAAAXgvhAAAAAABw29iAAAAAAAAAAAAAAAAAAAAArAAAABNlY2RzYS1zaGEyLW5pc3RwNTIxAAAACG5pc3RwNTIxAAAAhQQAbRx5iW1Df5or5XxJPYk1AvW4N6wBs8SbaVHJPTC9A8b1TkVGnt1kaF9hFe91oU/OD4oEXGXmZ5HHriqu9vMOFIoB+E9O9+PVVs5k2m1knO5cbZlOQiZArH0n14rwA/KjyNYcmJl8RaPpppWIVa8QdRx8xzV5qXCXBdnkIO0BEctL6qkAAACnAAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAACMAAAAQgG0o4194HYicZ3gK4ym504pz1qBZhAcyx3y3QQ9NSszdmTjWtyA0LbsvrIidd/yg4eFPeVmN1OQbYVGvc/JFaWsUwAAAEIBNEBvXRTq30NkmeBohz5OighBRT3PDNfzaxhHDtnKUdm7bdcrlajpWLTX59kEzBo4iNLVNSZ1pmJOdMIG6wh1MHM="
+
+
+const RSA4096_CA_B64: str = "AAAAB3NzaC1yc2EAAAADAQABAAACAQC5BJBXKERtqIs2+0pAsVAIqGuB8CnnrlEo8g84Jb0HAIGb3mDfq4RMDx6kroXuCESfHObq4W/FtV5CRtVSFl+YMWEwTrw9qilzek6LQyLMjz/BakvOTaJnmjKiYy52QQ7CaZKy1eLefRoCv5uezK6M2CQeS9BnnQACRyw7XiPMYz3TtBcRImrlsiLL6s+90xyahyYklyH4zlpv22RiwIZ/xXMzds4NUsbd4nHRcB5aT4Bbn3eedccNe2zVRVS+7gx7hpetFIysFbnzLvg1KRt2FkCffYvVMWY/JK975Ns88YYYe+yji1cm6KLXtStxplWt+/oW3r1HU1VvQyu9tkb8Kcj1KAevQI8Vzgb4y/JwaRblx+0LDFsnY55qsTUEuS+wRMznq1wEkTu3DzRhNpo62Xp1aVqQkxgOJ0HRAAZNSIcIF1qECZhfQ4dReVjc+sHaHffkBu2AvYmzR4txqViurhkhcKGd4xCYjVdc3N/o77WCqCvKUy1usGkXr0QSVpD42vt9b6Mkvfo2xnNRlLNIBvSSD40F/+UFosAcdiu4sY16ymFaMwdpBve54vnCE4ti8KCOO3KLjkhmwy9NCdb38BemSBEZi0eHMk+8wKq6ngDGCfVa8Y8ZyrUDvwLoiZzoB8SUw8CKxLXddw8zhCFdybCpmSjBvXnVc9/wcnJc0Q=="
+const RSA4096_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIBAZO4Lb9x1G1rCN3MHTT2AxpIVWhhXZki2Qinlajm/MAAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAAC0AAAACAAAACGhvc3RrZXkxAAAAFAAAABBob3N0LmV4YW1wbGUuY29tAAAAAF4L4QAAAAAAcNvYgAAAAAAAAAAAAAAAAAAAAhcAAAAHc3NoLXJzYQAAAAMBAAEAAAIBALkEkFcoRG2oizb7SkCxUAioa4HwKeeuUSjyDzglvQcAgZveYN+rhEwPHqSuhe4IRJ8c5urhb8W1XkJG1VIWX5gxYTBOvD2qKXN6TotDIsyPP8FqS85NomeaMqJjLnZBDsJpkrLV4t59GgK/m57MrozYJB5L0GedAAJHLDteI8xjPdO0FxEiauWyIsvqz73THJqHJiSXIfjOWm/bZGLAhn/FczN2zg1Sxt3icdFwHlpPgFufd551xw17bNVFVL7uDHuGl60UjKwVufMu+DUpG3YWQJ99i9UxZj8kr3vk2zzxhhh77KOLVyboote1K3GmVa37+hbevUdTVW9DK722RvwpyPUoB69AjxXOBvjL8nBpFuXH7QsMWydjnmqxNQS5L7BEzOerXASRO7cPNGE2mjrZenVpWpCTGA4nQdEABk1IhwgXWoQJmF9Dh1F5WNz6wdod9+QG7YC9ibNHi3GpWK6uGSFwoZ3jEJiNV1zc3+jvtYKoK8pTLW6waRevRBJWkPja+31voyS9+jbGc1GUs0gG9JIPjQX/5QWiwBx2K7ixjXrKYVozB2kG97ni+cITi2LwoI47couOSGbDL00J1vfwF6ZIERmLR4cyT7zAqrqeAMYJ9VrxjxnKtQO/AuiJnOgHxJTDwIrEtd13DzOEIV3JsKmZKMG9edVz3/ByclzRAAACFAAAAAxyc2Etc2hhMi01MTIAAAIAb3v+2Wj5hWRAWhwG9yqN0J3eXP6FaCSxwgFhidpbnuW/PagIbLUkznQl2Py7XPvn1sC/9Oi6z6mIcrC1XyOJGznTAC/9qIZbuTE096evG1hqJZMIi9w76pUL69NHD1+9nu+avnpVxfCSN4dQHuOtOnklkxaG3HT+uzKhVYT4qJHoMLGGlQeJFQY09etSsOgYXeH9K42znd4Mq8FEe/eS50hol6b2l4ByMZ8Inl27G4Gvi+AIo8DGF/HzXYyAmS/2tNMOsLtWA3SRYjSXlhvB7imAr86JIFSCpHpr55wbjx4iYhBflOcW5Bw7zYFAZzta4AlcFBMs9XOQw+BYinfUWNlo4x601YPC0Nkl4sC9mtQHNREPYynKRuT43hMjrnmsOhRMDcufaWwrYWQ65IcFQLNMEuv2c9EDRSbFoQsEB1Qpi5dt90rOLBz6qaBcw0HHLACMNNAOn+EHW/19oGUwD1RTbCltvJpzr2uCQXPylph85oGw+iFuOOygMh4nboF4QADx4TmuLxX8acci7BvR/trfOEyhHMRDPmzEwUVrnfvwTmEJ3D9r3Dq9yFTA5wQfWFBAw06ykBZHmUWqXvQTvAMaFaTwIin0bUDRIwWduAGm/SNC3Xj8ty7vnxcCciX8NAq2UQxWH6GTeqM+VLXbM7qZjUdwfadkeRAb09s/vyA="
+const RSA_USER_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIKGPHzJvBLa4IdVZ4m960QWzD2cRpUYcamjrjJmR7mOAAAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAACwAAAABAAAABXVzZXIxAAAACQAAAAVhbGljZQAAAABeC+EAAAAAAHDb2IAAAAAAAAAAggAAABVwZXJtaXQtWDExLWZvcndhcmRpbmcAAAAAAAAAF3Blcm1pdC1hZ2VudC1mb3J3YXJkaW5nAAAAAAAAABZwZXJtaXQtcG9ydC1mb3J3YXJkaW5nAAAAAAAAAApwZXJtaXQtcHR5AAAAAAAAAA5wZXJtaXQtdXNlci1yYwAAAAAAAAAAAAABFwAAAAdzc2gtcnNhAAAAAwEAAQAAAQEAq63ZYr8lJznP0EMn24L442Jc3ooPg6+eG4uuEww89WChTtbAX7StGI0J7s+w8XUZhH3w9lelu20XpSWkgE2qz5AuHRqR6EZ/TuWDtfrrYt3p7vqnsbxL+L3wBL1KlRIJIEdYFyIiRsl/CMWBibcad78p3/FFtoHj6R6ksACu7G0XWQ0K2YO8shqwQizrCQTFhieS9b/21oqJb4eJ9D3OVGAqopiPAXS4kVTYlH9bImO61MXhDVBzHPzWpyR7s8VBUXtcqiu0nOjoxOk8fdaCxrEQ0bKcdXjvh3+pD6tZcQ2/AZ653s+KaQ3HArZ81SO2HuUqmGIxCXwgACuXe+48XQAAARQAAAAMcnNhLXNoYTItNTEyAAABAAihRIsKIIWcLYC3MNi7EmuJ9lcnzIgGX3UBwVK5XC1mPToB7o7jXZ1m0V8Xl1oQmVP56LaqL0gXcuWHrf5g7Z8Cx4oMVR7EDv//3qZy7cW3uPushPtCzUJ8s6GazrU5BrSxOS4wXKH93rsc4l/1LihytCsUX8oYOvubb/sGf0COKjkEs2xMuPJcfciXyihMU+BgGiahPDMLCDPl2Aq+U7pDWToJfO7NMIdtUbuNLj8lF5nwKfEFDhcY0QE/nzVQ/ecm0r79mhTfA6FW1I6lrx7P9Ju0SKS9gQvl0OdFQwt0LxAQKx9bbCYRdKMu3WQn6kqL53pLrrQ0vbaIEFRam8c="
+
+const RSA_USER_CRIT_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIMjrHlz7vz9P0ek7yqoPtslRpkW9w/vs9ieMLRRzimi8AAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAAC4AAAABAAAABXVzZXIyAAAACQAAAAVhbGljZQAAAABeC+EAAAAAAHDb2IAAAAAiAAAADWZvcmNlLWNvbW1hbmQAAAANAAAACS9iaW4vdHJ1ZQAAAIIAAAAVcGVybWl0LVgxMS1mb3J3YXJkaW5nAAAAAAAAABdwZXJtaXQtYWdlbnQtZm9yd2FyZGluZwAAAAAAAAAWcGVybWl0LXBvcnQtZm9yd2FyZGluZwAAAAAAAAAKcGVybWl0LXB0eQAAAAAAAAAOcGVybWl0LXVzZXItcmMAAAAAAAAAAAAAARcAAAAHc3NoLXJzYQAAAAMBAAEAAAEBAKut2WK/JSc5z9BDJ9uC+ONiXN6KD4OvnhuLrhMMPPVgoU7WwF+0rRiNCe7PsPF1GYR98PZXpbttF6UlpIBNqs+QLh0akehGf07lg7X662Ld6e76p7G8S/i98AS9SpUSCSBHWBciIkbJfwjFgYm3Gne/Kd/xRbaB4+kepLAAruxtF1kNCtmDvLIasEIs6wkExYYnkvW/9taKiW+HifQ9zlRgKqKYjwF0uJFU2JR/WyJjutTF4Q1Qcxz81qcke7PFQVF7XKortJzo6MTpPH3WgsaxENGynHV474d/qQ+rWXENvwGeud7PimkNxwK2fNUjth7lKphiMQl8IAArl3vuPF0AAAEUAAAADHJzYS1zaGEyLTUxMgAAAQBYrGdK9eZDpQw0AJP7/GsnooKeJonV43vtK9AIukPxqoCwqBqrgoYTdKmKurdXHsZhbbjieUPxfyYmoyMyt1QQ0XVWz9iMn5KG0en0BWQXtUvRJV4zVdfqakCRIWxGpnlh0g1lNm63ubM9jz8z9LExiPBh2iSB2/8q2xaz4LqdwzDYpzHeI2yFD5OLvh9/ijXeVXwHbnrjfJ7locteQJqBZ66fzhwuAxt9P3ALQfgGpyMio49I78ukWpCd6I7C6jk6VUQhV75ZgH8FBNIthkOj1RmLfA+mZNzVmaCRFQaaiWwxL8ddmncRU/hXicxRx3NiqcOPymhQ43vOwarQjcIA"
+
+fn cert_of(b64: str) -> Certificate {
+    match parse_certificate(ok_bytes(b64_decode(b64))) {
+        .Ok(v) => v,
+        .Err(_) => Certificate {
+            algorithm: "".clone(), blob: Vec.new<u8>(),
+            key: empty_host_key("".clone(), Vec.new<u8>()),
+            serial: 0, cert_type: 0, key_id: "".clone(),
+            principals: Vec.new<str>(), valid_after: 0, valid_before: 0,
+            critical_options: Vec.new<str>(), extensions: Vec.new<str>(),
+            signature_key_blob: Vec.new<u8>(), signature_blob: Vec.new<u8>(),
+            signed_bytes: Vec.new<u8>(),
+        },
+    }
+}
+
+fn tampered_last(blob: Vec<u8>) -> Vec<u8> {
+    let out = blob.clone()
+    out[out.len() - 1] = out[out.len() - 1] ^ 1
+    out
+}
 
 fn verdict_of(entries: Vec<KnownHost>, host: str, port: u64, blob: Vec<u8>) -> HostKeyVerdict {
     match verify_host_key(entries, host, port, blob) {
+        .Ok(v) => v,
+        .Err(_) => HostKeyVerdict.Unknown,
+    }
+}
+
+fn verdict_at(
+    entries: Vec<KnownHost>,
+    host: str,
+    blob: Vec<u8>,
+    now: u64,
+) -> HostKeyVerdict {
+    match verify_host_key_at(entries, host, 22, blob, now) {
         .Ok(v) => v,
         .Err(_) => HostKeyVerdict.Unknown,
     }
@@ -259,7 +320,9 @@ test "kexinit roundtrip" {
     }
     assert parsed.cookie == cookie
     assert parsed.kex_algorithms[0] == "curve25519-sha256"
-    assert offers_strict_kex(parsed)
+    assert offers_strict_kex_as_client(parsed)
+    assert !offers_strict_kex_as_server(parsed)
+    assert strict_kex_active(parsed, sample_server())
     assert parsed.host_key_algorithms[0] == "ssh-ed25519"
     assert !parsed.first_kex_packet_follows
     // Rebuilding the parsed form reproduces the exact bytes.
@@ -337,13 +400,13 @@ test "curve25519 exchange message codecs" {
 }
 
 test "generic transport messages" {
-    let disc = build_disconnect(11, "bye")
+    let disc = ok_bytes(build_disconnect(11, "bye"))
     let parsed = match parse_disconnect(disc) {
         .Ok(v) => v,
         .Err(_) => Disconnect { reason_code: 0, description: "".clone(), language: "".clone() },
     }
     assert parsed.reason_code == 11 && parsed.description == "bye"
-    let req = build_service_request("ssh-userauth")
+    let req = ok_bytes(build_service_request("ssh-userauth"))
     assert req[0] == 5
     let accept = put_string_text(put_u8(Vec.new<u8>(), 6), "ssh-userauth")
     assert ok_str(parse_service_accept(accept)) == "ssh-userauth"
@@ -390,15 +453,19 @@ test "host key blob refusal" {
             put_string_text(Vec.new<u8>(), "ecdsa-sha2-nistp256"), "nistp384"),
         ok_bytes(b64_decode(EC_B64)).slice(0, 65))
     assert parse_host_key(wrong_curve) is .Err(_)
-    // Certificate blobs stay opaque but keep their algorithm name.
-    let cert = put_bytes(
+    // A blob that merely names a certificate algorithm is refused;
+    // a real OpenSSH certificate parses with its fields checked.
+    let fake_cert = put_bytes(
         put_string_text(Vec.new<u8>(), "ssh-ed25519-cert-v01@openssh.com"),
         [1, 2, 3, 4])
-    let parsed = match parse_host_key(cert) {
+    assert parse_host_key(fake_cert) is .Err(_)
+    assert parse_certificate(fake_cert) is .Err(_)
+    let parsed = match parse_host_key(cert_blob()) {
         .Ok(v) => v,
         .Err(_) => empty_host_key("".clone(), Vec.new<u8>()),
     }
     assert is_certificate_algorithm(parsed.algorithm)
+    assert parsed.ed25519_key.len() == 32
 }
 
 test "fingerprints match ssh-keygen" {
@@ -426,6 +493,7 @@ test "signature blobs and ed25519 verification" {
         .Ok(v) => v,
         .Err(_) => Signature {
             algorithm: "".clone(), blob: Vec.new<u8>(), signature: Vec.new<u8>(),
+            flags: 0, counter: 0,
         },
     }
     assert verify_ed25519_signature(key, sig, data)
@@ -475,17 +543,30 @@ test "known_hosts hashed entries" {
 
 test "known_hosts revoked and cert-authority" {
     let entries = kh(
-        "example.com ssh-ed25519 ${ED_B64}\n@revoked example.com ssh-ed25519 ${ED_B64}\n@cert-authority *.example.com ssh-rsa ${RSA_B64}\n")
+        "example.com ssh-ed25519 ${ED_B64}\n@revoked example.com ssh-ed25519 ${ED_B64}\n@cert-authority *.example.com ssh-ed25519 ${CA_B64}\n")
     // Revocation wins over the plain match for the same key.
     assert verdict_of(entries, "example.com", 22, ed_blob()) is .Revoked
-    // A certificate presented under a covered host reports the CA.
-    let cert = put_bytes(
+    // A real certificate (host.example.com, valid 2020..2035)
+    // under the trusted CA reports CertAuthority at a valid time.
+    let at = match verify_host_key_at(
+        entries, "host.example.com", 22, cert_blob(), 1700000000) {
+        .Ok(v) => v,
+        .Err(_) => HostKeyVerdict.Unknown,
+    }
+    assert at is .CertAuthority
+    // Without a clock it fails closed, never CertAuthority.
+    assert !(verdict_of(entries, "host.example.com", 22, cert_blob())
+        is .CertAuthority)
+    // Garbage naming a certificate algorithm is an error, and the
+    // CA key presented plainly is not a certificate verdict.
+    let fake_cert = put_bytes(
         put_string_text(Vec.new<u8>(), "ssh-ed25519-cert-v01@openssh.com"),
         [9, 9, 9])
-    assert verdict_of(entries, "host.example.com", 22, cert) is .CertAuthority
-    // The CA key itself presented plainly also reports CertAuthority.
-    assert verdict_of(entries, "host.example.com", 22, rsa_blob()) is .CertAuthority
-    assert verdict_of(entries, "elsewhere.net", 22, cert) is .Unknown
+    assert verify_host_key_at(
+        entries, "host.example.com", 22, fake_cert, 1700000000) is .Err(_)
+    assert !(verdict_of(entries, "host.example.com", 22, ca_blob())
+        is .CertAuthority)
+    assert verdict_of(entries, "elsewhere.net", 22, cert_blob()) is .Unknown
 }
 
 test "known_hosts refusal" {
@@ -561,7 +642,7 @@ test "audit: mpint zero and negative key components" {
     assert build_host_key_rsa([0], [0, 201]) is .Err(_)
     assert build_host_key_rsa([1], [0, 201]) is .Err(_)
     assert build_host_key_rsa([3], [0, 200]) is .Err(_)
-    assert build_host_key_rsa([3], [0, 201]) is .Ok(_)
+    assert build_host_key_rsa([3], [0, 201]) is .Err(_)
     // ECDSA signature r/s: negative and zero refused.
     let inner = put_string_bytes(Vec.new<u8>(), [128])
     let inner2 = put_string_bytes(inner, [1])
@@ -609,4 +690,513 @@ test "audit: packet alignment and aead negotiation" {
     assert !is_aead_cipher("aes256-ctr")
     assert cipher_block_size("aes256-gcm@openssh.com") == 16
     assert cipher_block_size("chacha20-poly1305@openssh.com") == 8
+}
+
+test "SSH-01 certificate verdict requires full validation" {
+    assert !is_certificate_algorithm("evil-cert-v01@openssh.com")
+    assert !is_certificate_algorithm("ssh-ed25519-cert-v01@openssh.com.evil")
+    assert is_certificate_algorithm("ssh-ed25519-cert-v01@openssh.com")
+    assert !is_key_type("ssh-rsaXYZ")
+    let entries = kh("@cert-authority *.example.com,*.example.org ssh-ed25519 ${CA_B64}\n")
+    assert verdict_at(entries, "host.example.com", cert_blob(), 1700000000) is .CertAuthority
+    // Wildcard principal *.example.org.
+    assert verdict_at(entries, "x.example.org", cert_blob(), 1700000000) is .CertAuthority
+    // Principal mismatch, expired, and not-yet-valid all fail closed.
+    assert !(verdict_at(entries, "other.example.com", cert_blob(), 1700000000) is .CertAuthority)
+    assert !(verdict_at(entries, "host.example.com", cert_blob(), 2100000000) is .CertAuthority)
+    assert !(verdict_at(entries, "host.example.com", cert_blob(), 1000000000) is .CertAuthority)
+    // Tampered signature byte: parses, but never verifies.
+    let tampered = cert_blob()
+    tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 1
+    assert !(verdict_at(entries, "host.example.com", tampered, 1700000000) is .CertAuthority)
+    // A plain entry with a different key wins over the certificate.
+    let with_plain = kh(
+        "host.example.com ssh-ed25519 ${ED_B64}\n@cert-authority *.example.com ssh-ed25519 ${CA_B64}\n")
+    let mismatch = match verify_host_key_at(
+        with_plain, "host.example.com", 22, cert_blob(), 1700000000) {
+        .Ok(v) => v,
+        .Err(_) => HostKeyVerdict.Unknown,
+    }
+    assert mismatch is .Mismatch
+    // Revoking the CA revokes its certificates.
+    let revoked_ca = kh(
+        "@revoked *.example.com ssh-ed25519 ${CA_B64}\n@cert-authority *.example.com ssh-ed25519 ${CA_B64}\n")
+    let revoked = match verify_host_key_at(
+        revoked_ca, "host.example.com", 22, cert_blob(), 1700000000) {
+        .Ok(v) => v,
+        .Err(_) => HostKeyVerdict.Unknown,
+    }
+    assert revoked is .Revoked
+    // Certificate fields are exposed and checked.
+    let cert = match parse_certificate(cert_blob()) {
+        .Ok(v) => v,
+        .Err(_) => Certificate {
+            algorithm: "".clone(), blob: Vec.new<u8>(),
+            key: empty_host_key("".clone(), Vec.new<u8>()),
+            serial: 0, cert_type: 0, key_id: "".clone(),
+            principals: Vec.new<str>(), valid_after: 0, valid_before: 0,
+            critical_options: Vec.new<str>(), extensions: Vec.new<str>(),
+            signature_key_blob: Vec.new<u8>(), signature_blob: Vec.new<u8>(),
+            signed_bytes: Vec.new<u8>(),
+        },
+    }
+    assert cert.cert_type == 2 && cert.serial == 42
+    assert cert.principals.len() == 2 && cert.key_id == "hostkey1"
+    assert verify_host_certificate(cert, ca_blob(), "host.example.com", 1700000000)
+    assert !verify_host_certificate(cert, ed_blob(), "host.example.com", 1700000000)
+}
+
+
+test "RSA CA host certificates verify (rsa-sha2-512 and 256)" {
+    let ca = ok_bytes(b64_decode(RSA_CA_B64))
+    let cert = cert_of(RSA_CERT_B64)
+    assert cert.serial == 42 && cert.cert_type == 2
+    assert verify_host_certificate(cert, ca, "host.example.com", 1700000000)
+    assert verify_host_certificate(cert, ca, "x.example.org", 1700000000)
+    let cert256 = cert_of(RSA256_CERT_B64)
+    assert verify_host_certificate(cert256, ca, "host.example.com", 1700000000)
+    // Wrong principal, expired, and not-yet-valid fail closed.
+    assert !verify_host_certificate(cert, ca, "other.example.com", 1700000000)
+    assert !verify_host_certificate(cert, ca, "host.example.com", 2000000000)
+    assert !verify_host_certificate(cert, ca, "host.example.com", 1500000000)
+    // Tampered signature byte and wrong CA never verify.
+    let tampered = cert_of(b64_encode(tampered_last(
+        ok_bytes(b64_decode(RSA_CERT_B64)))))
+    assert !verify_host_certificate(tampered, ca, "host.example.com", 1700000000)
+    assert !verify_host_certificate(cert,
+        ok_bytes(b64_decode(EC256_CA_B64)), "host.example.com", 1700000000)
+    // Forged struct: extending the validity window in the struct
+    // without re-signing must not resurrect an expired cert.
+    let forged = cert.clone()
+    forged.valid_before = 4000000000
+    assert !verify_host_certificate(forged, ca, "host.example.com", 2000000000)
+    // known_hosts @cert-authority verdict under the RSA CA.
+    let entries = kh("@cert-authority *.example.com ssh-rsa ${RSA_CA_B64}\n")
+    assert verdict_at(entries, "host.example.com",
+        ok_bytes(b64_decode(RSA_CERT_B64)), 1700000000) is .CertAuthority
+    // RSA-4096 CA verifies too; a user certificate (type 1)
+    // signed by the same RSA CA is not a host certificate.
+    assert verify_host_certificate(cert_of(RSA4096_CERT_B64),
+        ok_bytes(b64_decode(RSA4096_CA_B64)), "host.example.com", 1700000000)
+    let user_cert = cert_of(RSA_USER_CERT_B64)
+    assert user_cert.cert_type == 1
+    assert user_cert.critical_options.is_empty()
+    assert user_cert.extensions.len() == 5
+    assert !verify_host_certificate(user_cert, ca, "alice", 1700000000)
+    // Critical options and extensions land in the right fields
+    // (PROTOCOL.certkeys order: critical, extensions, reserved).
+    let crit_cert = cert_of(RSA_USER_CRIT_CERT_B64)
+    assert crit_cert.critical_options.len() == 1
+    assert crit_cert.critical_options[0] == "force-command"
+    assert crit_cert.extensions.len() == 5
+    assert !(verdict_at(entries, "host.example.com",
+        tampered_last(ok_bytes(b64_decode(RSA_CERT_B64))), 1700000000)
+        is .CertAuthority)
+}
+
+test "ECDSA CA host certificates verify (p256 p384 p521)" {
+    let cases: Vec<Vec<str>> = [
+        [EC256_CERT_B64.clone(), EC256_CA_B64.clone()],
+        [EC384_CERT_B64.clone(), EC384_CA_B64.clone()],
+        [EC521_CERT_B64.clone(), EC521_CA_B64.clone()],
+    ]
+    for pair in cases {
+        let cert = cert_of(pair[0])
+        let ca = ok_bytes(b64_decode(pair[1]))
+        assert verify_host_certificate(cert, ca, "host.example.com", 1700000000)
+        assert verify_host_certificate(cert, ca, "x.example.org", 1700000000)
+        assert !verify_host_certificate(cert, ca, "other.example.com", 1700000000)
+        assert !verify_host_certificate(cert, ca, "host.example.com", 2000000000)
+        assert !verify_host_certificate(cert, ca, "host.example.com", 1500000000)
+        let tampered = cert_of(b64_encode(tampered_last(
+            ok_bytes(b64_decode(pair[0])))))
+        assert !verify_host_certificate(tampered, ca, "host.example.com", 1700000000)
+    }
+    // Cross-curve CA substitution fails closed.
+    assert !verify_host_certificate(cert_of(EC256_CERT_B64),
+        ok_bytes(b64_decode(EC384_CA_B64)), "host.example.com", 1700000000)
+    let entries = kh(
+        "@cert-authority *.example.com ecdsa-sha2-nistp256 ${EC256_CA_B64}\n")
+    assert verdict_at(entries, "host.example.com",
+        ok_bytes(b64_decode(EC256_CERT_B64)), 1700000000) is .CertAuthority
+}
+
+test "RSA and ECDSA signature verification rejects forgeries" {
+    // Direct signature checks over the certificate bodies.
+    let rsa_cert = cert_of(RSA_CERT_B64)
+    let rsa_ca = match parse_host_key(ok_bytes(b64_decode(RSA_CA_B64))) {
+        .Ok(v) => v,
+        .Err(_) => empty_host_key("".clone(), Vec.new<u8>()),
+    }
+    let rsa_sig = match parse_signature(rsa_cert.signature_blob) {
+        .Ok(v) => v,
+        .Err(_) => Signature {
+            algorithm: "".clone(), blob: Vec.new<u8>(),
+            signature: Vec.new<u8>(), flags: 0, counter: 0,
+        },
+    }
+    assert verify_rsa_signature(rsa_ca, rsa_sig, rsa_cert.signed_bytes)
+    assert !verify_rsa_signature(rsa_ca, rsa_sig,
+        tampered_last(rsa_cert.signed_bytes))
+    // Signature representative >= modulus and truncated signature.
+    let big_sig = rsa_sig.clone()
+    let ff = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 256 { break }
+        ff.push(255)
+        i = i + 1
+    }
+    big_sig.signature = ff
+    assert !verify_rsa_signature(rsa_ca, big_sig, rsa_cert.signed_bytes)
+    let short_sig = rsa_sig.clone()
+    short_sig.signature = rsa_sig.signature.slice(0, 255)
+    assert !verify_rsa_signature(rsa_ca, short_sig, rsa_cert.signed_bytes)
+    // Algorithm confusion: SHA-256 label on a SHA-512 signature.
+    let confused = rsa_sig.clone()
+    confused.algorithm = "rsa-sha2-256".clone()
+    assert !verify_rsa_signature(rsa_ca, confused, rsa_cert.signed_bytes)
+
+    let ec_cert = cert_of(EC256_CERT_B64)
+    let ec_ca = match parse_host_key(ok_bytes(b64_decode(EC256_CA_B64))) {
+        .Ok(v) => v,
+        .Err(_) => empty_host_key("".clone(), Vec.new<u8>()),
+    }
+    let ec_sig = match parse_signature(ec_cert.signature_blob) {
+        .Ok(v) => v,
+        .Err(_) => Signature {
+            algorithm: "".clone(), blob: Vec.new<u8>(),
+            signature: Vec.new<u8>(), flags: 0, counter: 0,
+        },
+    }
+    assert verify_ecdsa_signature(ec_ca, ec_sig, ec_cert.signed_bytes)
+    assert !verify_ecdsa_signature(ec_ca, ec_sig,
+        tampered_last(ec_cert.signed_bytes))
+    // Forged r = 0 component, bypassing parse_signature.
+    let zero_r = ec_sig.clone()
+    let inner = match put_mpint_raw(Vec.new<u8>(), Vec.new<u8>()) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    let inner2 = match put_mpint_raw(inner, [1]) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    zero_r.signature = inner2
+    assert !verify_ecdsa_signature(ec_ca, zero_r, ec_cert.signed_bytes)
+    // Forged key components bypassing the parsers: even RSA
+    // exponent and an off-curve ECDSA point never verify.
+    let bad_rsa = rsa_ca.clone()
+    bad_rsa.rsa_e = [2]
+    assert !verify_rsa_signature(bad_rsa, rsa_sig, rsa_cert.signed_bytes)
+    let bad_ec = ec_ca.clone()
+    bad_ec.ecdsa_point = tampered_last(ec_ca.ecdsa_point)
+    assert !verify_ecdsa_signature(bad_ec, ec_sig, ec_cert.signed_bytes)
+    // Cross-algorithm confusion between the two verifiers.
+    assert !verify_ecdsa_signature(rsa_ca, rsa_sig, rsa_cert.signed_bytes)
+    assert !verify_rsa_signature(ec_ca, ec_sig, ec_cert.signed_bytes)
+}
+
+test "SSH-02 strict kex markers are directional and enforced" {
+    let cookie = ok_bytes(hex_decode("000102030405060708090a0b0c0d0e0f"))
+    let client = default_kexinit(cookie)
+    // Server sending the client marker: refused, not strict-capable.
+    let wrong_server = sample_server()
+    wrong_server.kex_algorithms = [
+        "curve25519-sha256".clone(),
+        "kex-strict-c-v00@openssh.com".clone(),
+    ]
+    assert !offers_strict_kex_as_server(wrong_server)
+    assert negotiate(client, wrong_server) is .Err(_)
+    // Client sending the server marker: also refused.
+    let wrong_client = default_kexinit(cookie.clone())
+    wrong_client.kex_algorithms = [
+        "curve25519-sha256".clone(),
+        "kex-strict-s-v00@openssh.com".clone(),
+    ]
+    assert negotiate(wrong_client, sample_server()) is .Err(_)
+    assert build_kexinit(wrong_client) is .Ok(_)
+    // Guard: extraneous messages during initial kex abort, sequence
+    // resets after NEWKEYS.
+    let guard = strict_kex_guard(client, sample_server())
+    assert guard.active
+    assert guard.observe(MSG_KEXINIT) is .Ok(1)
+    assert guard.observe(MSG_IGNORE) is .Err(_)
+    let guard2 = strict_kex_guard(client, sample_server())
+    assert guard2.observe(MSG_KEXINIT) is .Ok(_)
+    assert guard2.observe(30) is .Ok(_)
+    assert guard2.observe(MSG_NEWKEYS) is .Ok(0)
+    assert guard2.observe(MSG_IGNORE) is .Ok(1)
+    assert strict_kex_message_allowed(true, 31)
+    assert !strict_kex_message_allowed(true, MSG_DEBUG)
+    assert strict_kex_message_allowed(false, MSG_DEBUG)
+}
+
+test "SSH-03 packet alignment and block size" {
+    // packet_length 6, total 10 bytes: not a multiple of 8.
+    let short: Vec<u8> = [0, 0, 0, 6, 4, 20, 0, 0, 0, 0]
+    assert try_decode_packet(short).state == DECODE_ERROR
+    assert decode_packet(short) is .Err(_)
+    // Non-cipher block sizes are refused on both sides.
+    let padding: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert encode_packet_block([20], padding, 9) is .Err(_)
+    let packet = ok_bytes(encode_packet([20], padding))
+    assert decode_packet_block(packet, 9) is .Err(_)
+    assert try_decode_packet_block(packet, 0).state == DECODE_ERROR
+    assert cipher_block_size("arcfour") == 0
+    assert cipher_block_size("aes256-ctr") == 16
+    assert valid_block_size(8) && valid_block_size(16) && valid_block_size(32)
+    assert !valid_block_size(7)
+}
+
+test "SSH-04 negotiation floor rejects weak and none algorithms" {
+    let cookie = ok_bytes(hex_decode("000102030405060708090a0b0c0d0e0f"))
+    // Both sides offering only weak suites: error, never a downgrade.
+    let weak_client = default_kexinit(cookie)
+    weak_client.kex_algorithms = ["diffie-hellman-group1-sha1".clone()]
+    weak_client.host_key_algorithms = ["ssh-rsa".clone()]
+    weak_client.encryption_c2s = ["arcfour".clone()]
+    weak_client.encryption_s2c = ["none".clone()]
+    weak_client.mac_c2s = ["hmac-md5".clone()]
+    weak_client.mac_s2c = ["hmac-sha1".clone()]
+    weak_client.compression_c2s = ["zlib@openssh.com".clone()]
+    weak_client.compression_s2c = ["zlib".clone()]
+    let weak_server = sample_server()
+    weak_server.kex_algorithms = weak_client.kex_algorithms.clone()
+    weak_server.host_key_algorithms = weak_client.host_key_algorithms.clone()
+    weak_server.encryption_c2s = weak_client.encryption_c2s.clone()
+    weak_server.encryption_s2c = weak_client.encryption_s2c.clone()
+    weak_server.mac_c2s = weak_client.mac_c2s.clone()
+    weak_server.mac_s2c = weak_client.mac_s2c.clone()
+    weak_server.compression_c2s = weak_client.compression_c2s.clone()
+    weak_server.compression_s2c = weak_client.compression_s2c.clone()
+    assert negotiate(weak_client, weak_server) is .Err(_)
+    assert build_kexinit(weak_client) is .Err(_)
+    // Weak listed first is skipped for a later strong algorithm.
+    let mixed = default_kexinit(cookie.clone())
+    mixed.kex_algorithms = [
+        "diffie-hellman-group1-sha1".clone(),
+        "curve25519-sha256".clone(),
+    ]
+    mixed.encryption_c2s = ["none".clone(), "chacha20-poly1305@openssh.com".clone()]
+    let mixed_server = sample_server()
+    mixed_server.kex_algorithms = mixed.kex_algorithms.clone()
+    mixed_server.encryption_c2s = mixed.encryption_c2s.clone()
+    let chosen = match negotiate(mixed, mixed_server) {
+        .Ok(v) => v,
+        .Err(_) => Negotiated {
+            kex: "".clone(), host_key: "".clone(), encryption_c2s: "".clone(),
+            encryption_s2c: "".clone(), mac_c2s: "".clone(), mac_s2c: "".clone(),
+            compression_c2s: "".clone(), compression_s2c: "".clone(),
+            language_c2s: "".clone(), language_s2c: "".clone(),
+        },
+    }
+    assert chosen.kex == "curve25519-sha256"
+    assert chosen.encryption_c2s == "chacha20-poly1305@openssh.com"
+    // AEAD peer with empty MAC lists negotiates; non-AEAD cannot.
+    let aead_server = sample_server()
+    aead_server.mac_c2s = Vec.new<str>()
+    aead_server.mac_s2c = Vec.new<str>()
+    let client = default_kexinit(cookie.clone())
+    assert negotiate(client, aead_server) is .Ok(_)
+    let ctr_client = default_kexinit(cookie.clone())
+    ctr_client.encryption_c2s = ["aes256-ctr".clone()]
+    ctr_client.encryption_s2c = ["aes256-ctr".clone()]
+    ctr_client.mac_c2s = Vec.new<str>()
+    ctr_client.mac_s2c = Vec.new<str>()
+    let ctr_server = sample_server()
+    ctr_server.encryption_c2s = ["aes256-ctr".clone()]
+    ctr_server.encryption_s2c = ["aes256-ctr".clone()]
+    ctr_server.mac_c2s = Vec.new<str>()
+    ctr_server.mac_s2c = Vec.new<str>()
+    assert negotiate(ctr_client, ctr_server) is .Err(_)
+    // Negotiated host-key algorithm binds the presented blob.
+    assert negotiated_host_key_matches(chosen, ed_blob())
+    assert !negotiated_host_key_matches(chosen, rsa_blob())
+    assert !negotiated_host_key_matches(chosen, cert_blob())
+}
+
+test "SSH-05 key and signature component validation" {
+    let rsa = match parse_host_key(rsa_blob()) {
+        .Ok(v) => v,
+        .Err(_) => empty_host_key("".clone(), Vec.new<u8>()),
+    }
+    // e >= n, and a sub-2048-bit modulus, are refused.
+    assert build_host_key_rsa(rsa.rsa_n, rsa.rsa_n) is .Err(_)
+    let small_n = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 255 { break }
+        small_n.push(255)
+        i = i + 1
+    }
+    assert build_host_key_rsa([3], small_n) is .Err(_)
+    assert build_host_key_rsa(rsa.rsa_e, rsa.rsa_n) is .Ok(_)
+    // ECDSA point must be on the curve, not just 0x04-prefixed.
+    let ec = match parse_host_key(ok_bytes(b64_decode(EC_B64))) {
+        .Ok(v) => v,
+        .Err(_) => empty_host_key("".clone(), Vec.new<u8>()),
+    }
+    assert build_host_key_ecdsa("nistp256", ec.ecdsa_point) is .Ok(_)
+    let off_curve = ec.ecdsa_point.clone()
+    off_curve[off_curve.len() - 1] = off_curve[off_curve.len() - 1] ^ 1
+    assert build_host_key_ecdsa("nistp256", off_curve) is .Err(_)
+    let zero_point: Vec<u8> = [4]
+    let j: u64 = 0
+    loop {
+        if j >= 64 { break }
+        zero_point.push(0)
+        j = j + 1
+    }
+    assert build_host_key_ecdsa("nistp256", zero_point) is .Err(_)
+    // Unknown algorithm and rsa-sha2 key blobs are refused.
+    let unknown = put_string_bytes(
+        put_string_text(Vec.new<u8>(), "ssh-rsaXYZ"), [1, 2, 3])
+    assert parse_host_key(unknown) is .Err(_)
+    let rsa_sha2_blob = put_bytes(
+        put_string_text(Vec.new<u8>(), "rsa-sha2-256"),
+        rsa_blob().slice(11, rsa_blob().len()))
+    assert parse_host_key(rsa_sha2_blob) is .Err(_)
+    // Signatures: ssh-rsa (SHA-1) refused, RSA length checked.
+    let sig256 = Vec.new<u8>()
+    let k: u64 = 0
+    loop {
+        if k >= 256 { break }
+        sig256.push(7)
+        k = k + 1
+    }
+    assert build_signature("ssh-rsa", sig256) is .Err(_)
+    assert build_signature("rsa-sha2-256", [1, 2, 3]) is .Err(_)
+    assert build_signature("rsa-sha2-256", sig256) is .Ok(_)
+    assert build_signature("ssh-dss", sig256) is .Err(_)
+    // ECDSA r at the curve order is refused; r = [0] is
+    // non-canonical mpint and refused.
+    let order = ok_bytes(hex_decode(
+        "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"))
+    let inner = put_string_bytes(Vec.new<u8>(), order)
+    let inner2 = put_string_bytes(inner, [1])
+    assert build_signature("ecdsa-sha2-nistp256", inner2) is .Err(_)
+    let inner3 = put_string_bytes(Vec.new<u8>(), [0])
+    let inner4 = put_string_bytes(inner3, [1])
+    assert build_signature("ecdsa-sha2-nistp256", inner4) is .Err(_)
+    // Security-key signature format carries flags and counter.
+    let sk_sig = Vec.new<u8>()
+    let m: u64 = 0
+    loop {
+        if m >= 64 { break }
+        sk_sig.push(9)
+        m = m + 1
+    }
+    assert build_signature("sk-ssh-ed25519@openssh.com", sk_sig) is .Err(_)
+    let sk_blob = ok_bytes(build_signature_sk(
+        "sk-ssh-ed25519@openssh.com", sk_sig, 5, 12345))
+    let parsed_sk = match parse_signature(sk_blob) {
+        .Ok(v) => v,
+        .Err(_) => Signature {
+            algorithm: "".clone(), blob: Vec.new<u8>(),
+            signature: Vec.new<u8>(), flags: 0, counter: 0,
+        },
+    }
+    assert parsed_sk.flags == 5 && parsed_sk.counter == 12345
+    assert build_signature_sk(
+        "sk-ssh-ed25519@openssh.com", sk_sig, 256, 1) is .Err(_)
+}
+
+test "SSH-06 mpint zero is canonical only as empty" {
+    assert mpint_validate([0]) is .Err(_)
+    assert put_mpint_raw(Vec.new<u8>(), [0]) is .Err(_)
+    assert mpint_decode_u64([0]) is .Err(_)
+    assert mpint_decode_i64([0]) is .Err(_)
+    assert mpint_encode_u64(0).is_empty()
+    assert mpint_validate(Vec.new<u8>()) is .Ok(_)
+    assert put_mpint_raw(Vec.new<u8>(), Vec.new<u8>()) is .Ok(_)
+}
+
+test "SSH-07 authorized_keys grammar is exact" {
+    // Key type smuggled after an option value is refused.
+    assert parse_authorized_keys(
+        "command=echo ssh-rsaXYZ ${ED_B64}") is .Err(_)
+    assert parse_authorized_keys("ssh-rsaXYZ ${ED_B64}") is .Err(_)
+    // Unquoted option value containing a space (Rumi cross-check):
+    // the space ends the options field, so this cannot parse as
+    // command="echo hi" and is refused rather than misread.
+    assert parse_authorized_keys(
+        "command=echo hi ssh-ed25519 ${ED_B64}") is .Err(_)
+    // Unknown options are refused, not returned to be ignored.
+    assert parse_authorized_keys(
+        "bogus-option ssh-ed25519 ${ED_B64}") is .Err(_)
+    assert parse_authorized_keys(
+        "restrict,bogus=1 ssh-ed25519 ${ED_B64}") is .Err(_)
+    // Options are one field; a second options-like field is refused.
+    assert parse_authorized_keys(
+        "restrict no-pty ssh-ed25519 ${ED_B64}") is .Err(_)
+    // Quoted spaces inside an option value still parse.
+    let ok = match parse_authorized_keys(
+        "command=\"echo hi there\",restrict ssh-ed25519 ${ED_B64} note") {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<AuthorizedKey>(),
+    }
+    assert ok.len() == 1
+    assert ok[0].options == "command=\"echo hi there\",restrict"
+    assert ok[0].key_type == "ssh-ed25519"
+}
+
+test "SSH-08 version, writers and pattern edges" {
+    // 255 content characters + CRLF = 257 on the wire: refused.
+    let long_comment = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 240 { break }
+        long_comment = "${long_comment}x"
+        i = i + 1
+    }
+    assert parse_version_line(
+        "SSH-2.0-OpenSSH_9.6 ${long_comment}\r\n") is .Err(_)
+    assert parse_version_line("SSH-2.0-OpenSSH_9.6\n") is .Err(_)
+    assert parse_version_line("SSH-2.0-OpenSSH_9.6\r\n") is .Ok(_)
+    // Banner lines before the identification string.
+    let exchange = match parse_version_exchange(
+        "Welcome to the server\r\nSSH-2.0-OpenSSH_9.6\r\n") {
+        .Ok(v) => v,
+        .Err(_) => Version {
+            protocol: "".clone(), software: "".clone(), comment: "".clone(),
+        },
+    }
+    assert exchange.software == "OpenSSH_9.6"
+    assert parse_version_exchange("SSH-2.0-OpenSSH_9.6\r\nextra\r\n") is .Err(_)
+    assert parse_version_exchange("banner only\r\n") is .Err(_)
+    assert parse_version_exchange("SSH-2.0-OpenSSH_9.6\n") is .Err(_)
+    // Checked writers refuse truncation.
+    assert put_u8_checked(Vec.new<u8>(), 255) is .Ok(_)
+    assert put_u8_checked(Vec.new<u8>(), 256) is .Err(_)
+    assert put_u32_checked(Vec.new<u8>(), 4294967295) is .Ok(_)
+    assert put_u32_checked(Vec.new<u8>(), 4294967296) is .Err(_)
+    assert build_disconnect(4294967296, "bye") is .Err(_)
+    assert build_disconnect(11, "bye") is .Ok(_)
+    assert build_service_request("bad service") is .Err(_)
+    // Hand-built patterns cannot smuggle a port or cut UTF-8.
+    let smuggled = KnownHost {
+        marker: "".clone(),
+        patterns: ["[example.com]X443".clone()],
+        hashed: false,
+        salt: Vec.new<u8>(),
+        hash: Vec.new<u8>(),
+        key_type: "ssh-ed25519".clone(),
+        key_blob: ed_blob(),
+        comment: "".clone(),
+    }
+    assert !known_host_matches(smuggled, "example.com", 43)
+    assert !known_host_matches(smuggled, "example.com", 443)
+    let non_ascii = KnownHost {
+        marker: "".clone(),
+        patterns: ["[a]é".clone()],
+        hashed: false,
+        salt: Vec.new<u8>(),
+        hash: Vec.new<u8>(),
+        key_type: "ssh-ed25519".clone(),
+        key_blob: ed_blob(),
+        comment: "".clone(),
+    }
+    assert !known_host_matches(non_ascii, "a", 22)
+    assert parse_known_hosts("[example.com]:0 ssh-ed25519 ${ED_B64}") is .Err(_)
+    assert parse_known_hosts("[example.com]:65536 ssh-ed25519 ${ED_B64}") is .Err(_)
+    assert parse_known_hosts("[example.com]:2222 ssh-ed25519 ${ED_B64}") is .Ok(_)
 }

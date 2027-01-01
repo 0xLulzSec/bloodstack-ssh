@@ -4,18 +4,14 @@ namespace bloodstack_ssh
 // negotiate against a server-shaped offer, and verify a host key
 // against a known_hosts entry by fingerprint and verdict.
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     let cookie = match hex_decode("000102030405060708090a0b0c0d0e0f") { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
     let client = default_kexinit(cookie)
     let payload = match build_kexinit(client) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
     let pad_len = padding_len_for(payload.len(), 8)
-    let padding = Vec.new<u8>()
-    let i: u64 = 0
-    loop {
-        if i >= pad_len { break }
-        padding.push(0)
-        i = i + 1
-    }
+    // Padding must be random bytes in a live connection
+    // (RFC 4253 section 6); deterministic padding is for tests.
+    let padding = std.sys.Random.bytes(pad_len)?
     let packet = match encode_packet(payload, padding) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
     let decoded = try_decode_packet(packet)
     let parsed = match parse_kexinit(decoded.payload) { .Ok(v) => v, .Err(_) => default_kexinit(cookie.clone()) }
