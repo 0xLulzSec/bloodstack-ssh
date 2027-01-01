@@ -1,0 +1,1806 @@
+namespace bloodstack_ssh
+
+// Stage 2-3: encrypted transport, authentication and channels.
+//
+// Profile implemented end to end (client and server sides, pure
+// functions over byte vectors; callers own sockets and randomness):
+//
+//   curve25519-sha256 + chacha20-poly1305@openssh.com + none
+//
+// Host-key verification accepts ssh-ed25519, rsa-sha2-256/512,
+// ecdsa-sha2-nistp256/384/521 and host certificates of those types
+// (CA verification from keys.blood); security-key host keys fail
+// closed. Signing (server host key, client publickey auth) is
+// Ed25519 only. Anything outside the profile is refused, never
+// negotiated down: a peer that will not speak curve25519-sha256 /
+// chacha20-poly1305 gets an error, not a weaker suite.
+//
+// Fail-closed rules that matter:
+// - The client refuses Unknown / Mismatch / Revoked host keys.
+//   There is no trust-on-first-use path in this package; the caller
+//   pins the key (known_hosts entries) before connecting.
+// - Packet length is decrypted and bounds-checked before the rest
+//   of the packet is buffered towards, and the Poly1305 tag is
+//   verified (constant time) before any plaintext is released or
+//   the sequence number advances.
+// - Auth and channel parsers cap every field, refuse trailing
+//   bytes, unknown methods/request types and password-change, and
+//   the server-side guards cap attempts and channels.
+// - A cipher refuses to seal past the rekey packet/byte limits;
+//   rekeying is a fresh key exchange that keeps the session id.
+
+pub const MSG_USERAUTH_REQUEST: u64 = 50
+pub const MSG_USERAUTH_FAILURE: u64 = 51
+pub const MSG_USERAUTH_SUCCESS: u64 = 52
+pub const MSG_USERAUTH_BANNER: u64 = 53
+pub const MSG_USERAUTH_PK_OK: u64 = 60
+pub const MSG_CHANNEL_OPEN: u64 = 90
+pub const MSG_CHANNEL_OPEN_CONFIRMATION: u64 = 91
+pub const MSG_CHANNEL_OPEN_FAILURE: u64 = 92
+pub const MSG_CHANNEL_WINDOW_ADJUST: u64 = 93
+pub const MSG_CHANNEL_DATA: u64 = 94
+pub const MSG_CHANNEL_EXTENDED_DATA: u64 = 95
+pub const MSG_CHANNEL_EOF: u64 = 96
+pub const MSG_CHANNEL_CLOSE: u64 = 97
+pub const MSG_CHANNEL_REQUEST: u64 = 98
+pub const MSG_CHANNEL_SUCCESS: u64 = 99
+pub const MSG_CHANNEL_FAILURE: u64 = 100
+
+pub const MAX_USERNAME_LEN: u64 = 64
+pub const MAX_PASSWORD_LEN: u64 = 1024
+pub const MAX_COMMAND_LEN: u64 = 8192
+pub const MAX_CHANNELS: u64 = 16
+pub const MAX_CHANNEL_WINDOW: u64 = 16777216
+pub const MAX_CHANNEL_PACKET: u64 = 32768
+pub const MAX_AUTH_ATTEMPTS: u64 = 6
+pub const REKEY_PACKET_LIMIT: u64 = 2147483648
+pub const REKEY_BYTE_LIMIT: u64 = 1073741824
+
+priv fn arr32(bs: Vec<u8>) -> [u8; 32] {
+    let out: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let i: u64 = 0
+    loop {
+        if i >= 32 || i >= bs.len() { break }
+        out[i] = bs[i]
+        i = i + 1
+    }
+    out
+}
+
+priv fn sha256_vec(data: Vec<u8>) -> Vec<u8> {
+    vec_of_32(std.crypto.sha256(data))
+}
+
+priv fn all_zero(bs: Vec<u8>) -> bool {
+    for b in bs { if b != 0 { return false } }
+    true
+}
+
+// ---------- curve25519 (RFC 8731) ----------
+
+pub fn curve25519_public_key(private_key: Vec<u8>) -> Result<Vec<u8>, str> {
+    if private_key.len() != 32 {
+        return .Err("curve25519 private key must be 32 bytes")
+    }
+    if all_zero(private_key) {
+        return .Err("curve25519 private key is all zero")
+    }
+    .Ok(vec_of_32(std.crypto.x25519_public(arr32(private_key))))
+}
+
+pub fn curve25519_shared_secret(
+    private_key: Vec<u8>,
+    peer_public: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    if private_key.len() != 32 {
+        return .Err("curve25519 private key must be 32 bytes")
+    }
+    if all_zero(private_key) {
+        return .Err("curve25519 private key is all zero")
+    }
+    if !valid_curve25519_public(peer_public) {
+        return .Err("curve25519 peer public key is not a valid point")
+    }
+    let shared = match try std.crypto.x25519_shared(
+        arr32(private_key), arr32(peer_public)) {
+        .Ok(v) => vec_of_32(v),
+        .Err(_) => return .Err("curve25519 peer public key is a low-order point"),
+    }
+    if all_zero(shared) {
+        return .Err("curve25519 shared secret is all zero")
+    }
+    .Ok(shared)
+}
+
+// mpint encoding of the shared secret K for the exchange hash and
+// key derivation: minimal two's complement, so leading zero bytes
+// are stripped and a 0x00 is prepended when the high bit is set.
+priv fn mpint_of_shared(shared: Vec<u8>) -> Vec<u8> {
+    let start: u64 = 0
+    loop {
+        if start >= shared.len() || shared[start] != 0 { break }
+        start = start + 1
+    }
+    let mag = shared.slice(start, shared.len())
+    if mag.is_empty() { return Vec.new<u8>() }
+    if mag[0] < 128 { return mag }
+    let out = Vec.new<u8>()
+    out.push(0)
+    for b in mag { out.push(b) }
+    out
+}
+
+// ---------- exchange hash and key derivation (RFC 4253 7.2, 8) ----------
+
+pub fn exchange_hash(
+    client_version: str,
+    server_version: str,
+    client_kexinit: Vec<u8>,
+    server_kexinit: Vec<u8>,
+    host_key_blob: Vec<u8>,
+    q_c: Vec<u8>,
+    q_s: Vec<u8>,
+    shared_secret: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    // Version strings enter the hash without CRLF; parse first so a
+    // caller cannot hash a line the peer never sent (or SSH-1).
+    match parse_version_line(client_version) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    match parse_version_line(server_version) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    match parse_kexinit(client_kexinit) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    match parse_kexinit(server_kexinit) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    match parse_host_key(host_key_blob) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    if !valid_curve25519_public(q_c) || !valid_curve25519_public(q_s) {
+        return .Err("curve25519 ephemeral public key is not a valid point")
+    }
+    if shared_secret.len() != 32 || all_zero(shared_secret) {
+        return .Err("shared secret must be 32 non-zero bytes")
+    }
+    let out = Vec.new<u8>()
+    out = put_string_text(out, client_version)
+    out = put_string_text(out, server_version)
+    out = put_string_bytes(out, client_kexinit)
+    out = put_string_bytes(out, server_kexinit)
+    out = put_string_bytes(out, host_key_blob)
+    out = put_string_bytes(out, q_c)
+    out = put_string_bytes(out, q_s)
+    out = match put_mpint_raw(out, mpint_of_shared(shared_secret)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(sha256_vec(out))
+}
+
+pub struct TransportKeys {
+    priv c2s: Vec<u8>
+    priv s2c: Vec<u8>
+}
+
+pub fn TransportKeys.c2s_len(keys: TransportKeys) -> u64 { keys.c2s.len() }
+pub fn TransportKeys.s2c_len(keys: TransportKeys) -> u64 { keys.s2c.len() }
+
+pub fn TransportKeys.equals(a: TransportKeys, b: TransportKeys) -> bool {
+    bytes_equal(a.c2s, b.c2s) && bytes_equal(a.s2c, b.s2c)
+}
+
+// One KDF output of `len` bytes: HASH(K || H || letter || session_id),
+// extended with HASH(K || H || previous) blocks (RFC 4253 7.2).
+priv fn kdf_output(
+    shared: Vec<u8>,
+    hash: Vec<u8>,
+    letter: u8,
+    session_id: Vec<u8>,
+    len: u64,
+) -> Vec<u8> {
+    let k = match put_mpint_raw(Vec.new<u8>(), mpint_of_shared(shared)) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    let seed = Vec.new<u8>()
+    seed = put_bytes(seed, k)
+    seed = put_bytes(seed, hash)
+    seed.push(letter)
+    seed = put_bytes(seed, session_id)
+    let out = sha256_vec(seed)
+    loop {
+        if out.len() >= len { break }
+        let block_in = Vec.new<u8>()
+        block_in = put_bytes(block_in, k)
+        block_in = put_bytes(block_in, hash)
+        block_in = put_bytes(block_in, out)
+        for b in sha256_vec(block_in) { out.push(b) }
+    }
+    out.slice(0, len)
+}
+
+// chacha20-poly1305@openssh.com takes a 64-byte key per direction
+// (two 32-byte ChaCha keys) and no separate IV/MAC key material.
+pub fn derive_transport_keys(
+    shared_secret: Vec<u8>,
+    hash: Vec<u8>,
+    session_id: Vec<u8>,
+) -> Result<TransportKeys, str> {
+    if shared_secret.len() != 32 || all_zero(shared_secret) {
+        return .Err("shared secret must be 32 non-zero bytes")
+    }
+    if hash.len() != 32 { return .Err("exchange hash must be 32 bytes") }
+    if session_id.len() != 32 { return .Err("session id must be 32 bytes") }
+    .Ok(TransportKeys {
+        c2s: kdf_output(shared_secret, hash, 67, session_id, 64),
+        s2c: kdf_output(shared_secret, hash, 68, session_id, 64),
+    })
+}
+
+// ---------- chacha20-poly1305 packet cipher ----------
+// PROTOCOL.chacha20poly1305: the 64-byte key splits into the main
+// key (first 32 bytes: encrypts the payload and generates the
+// Poly1305 key) and the header key (last 32 bytes: encrypts the
+// packet length). The nonce is the packet sequence number as a
+// 64-bit big-endian integer in the low half of the 96-bit ChaCha
+// nonce. Length uses counter 0, the Poly1305 key is the first 32
+// bytes of the main-key counter-0 keystream, the payload uses
+// counter 1. The tag covers the encrypted length and the
+// encrypted packet. Alignment differs from RFC 4253 framing: the
+// packet_length value itself is a multiple of 8 (the length field
+// is encrypted separately and not counted), which OpenSSH
+// enforces; chacha_padding_len_for computes padding for it.
+
+pub struct PacketCipher {
+    priv key: Vec<u8>
+    priv seq: u64
+    priv packets: u64
+    priv bytes: u64
+}
+
+pub fn packet_cipher(key: Vec<u8>, seq: u64) -> Result<PacketCipher, str> {
+    packet_cipher_resumed(key, seq, 0, 0)
+}
+
+pub fn packet_cipher_resumed(
+    key: Vec<u8>,
+    seq: u64,
+    packets: u64,
+    bytes: u64,
+) -> Result<PacketCipher, str> {
+    if key.len() != 64 {
+        return .Err("chacha20-poly1305 key must be 64 bytes")
+    }
+    if all_zero(key) { return .Err("chacha20-poly1305 key is all zero") }
+    if seq > 4294967295 { return .Err("packet sequence exceeds uint32") }
+    if packets > REKEY_PACKET_LIMIT || bytes > REKEY_BYTE_LIMIT {
+        return .Err("cipher counters exceed rekey limits")
+    }
+    .Ok(PacketCipher { key: key.clone(), seq: seq, packets: packets, bytes: bytes })
+}
+
+pub fn PacketCipher.sequence(c: PacketCipher) -> u64 { c.seq }
+pub fn PacketCipher.packets(c: PacketCipher) -> u64 { c.packets }
+pub fn PacketCipher.bytes(c: PacketCipher) -> u64 { c.bytes }
+
+pub fn PacketCipher.needs_rekey(c: PacketCipher) -> bool {
+    c.packets >= REKEY_PACKET_LIMIT || c.bytes >= REKEY_BYTE_LIMIT
+}
+
+pub fn chacha_padding_len_for(payload_len: u64) -> u64 {
+    let pad = 8 - ((1 + payload_len) % 8)
+    if pad < MIN_PADDING { pad + 8 } else { pad }
+}
+
+priv fn chacha_nonce(seq: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    nonce[8] = ((seq >> 24) & 255).to_u8()
+    nonce[9] = ((seq >> 16) & 255).to_u8()
+    nonce[10] = ((seq >> 8) & 255).to_u8()
+    nonce[11] = (seq & 255).to_u8()
+    nonce
+}
+
+priv fn chacha_xor(
+    key: Vec<u8>,
+    counter: u64,
+    seq: u64,
+    data: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    let out = Vec.filled<u8>(data.len(), 0)
+    match try std.crypto.chacha20_xor_into(
+        arr32(key), counter.to_u32(), chacha_nonce(seq), data, mut out) {
+        .Ok(_) => .Ok(out),
+        .Err(_) => .Err("chacha20 encryption failed"),
+    }
+}
+
+priv fn poly1305_tag(key2: Vec<u8>, seq: u64, data: Vec<u8>) -> Result<Vec<u8>, str> {
+    let zeros = Vec.filled<u8>(32, 0)
+    let poly_key = match chacha_xor(key2, 0, seq, zeros) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let tag = Vec.filled<u8>(16, 0)
+    std.crypto.poly1305_mac(arr32(poly_key), data, mut tag)
+    .Ok(tag)
+}
+
+pub fn PacketCipher.seal(
+    mut c: PacketCipher,
+    payload: Vec<u8>,
+    padding: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    if c.needs_rekey() {
+        return .Err("rekey limit reached; refusing to seal more packets")
+    }
+    if payload.is_empty() {
+        return .Err("packet payload is empty")
+    }
+    if padding.len() < MIN_PADDING || padding.len() > 255 {
+        return .Err("packet padding length out of range")
+    }
+    let packet_length = 1 + payload.len() + padding.len()
+    if packet_length > MAX_PACKET_LENGTH {
+        return .Err("packet exceeds maximum length")
+    }
+    if packet_length % 8 != 0 {
+        return .Err("chacha20-poly1305 packet_length is not a multiple of 8")
+    }
+    let plain = put_u32(Vec.new<u8>(), packet_length)
+    plain = put_u8(plain, padding.len())
+    plain = put_bytes(plain, payload)
+    plain = put_bytes(plain, padding)
+    let key1 = c.key.slice(32, 64)
+    let key2 = c.key.slice(0, 32)
+    let enc_len = match chacha_xor(key1, 0, c.seq, plain.slice(0, 4)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let enc_body = match chacha_xor(
+        key2, 1, c.seq, plain.slice(4, plain.len())) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let sealed = concat_bytes(enc_len, enc_body)
+    let tag = match poly1305_tag(key2, c.seq, sealed) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    c.seq = (c.seq + 1) % 4294967296
+    c.packets = c.packets + 1
+    c.bytes = c.bytes + sealed.len() + 16
+    .Ok(concat_bytes(sealed, tag))
+}
+
+pub struct CipherDecode {
+    pub state: u64
+    pub payload: Vec<u8>
+    pub consumed: u64
+    pub error: str
+}
+
+priv fn cipher_error(msg: str) -> CipherDecode {
+    CipherDecode {
+        state: DECODE_ERROR,
+        payload: Vec.new<u8>(),
+        consumed: 0,
+        error: msg.clone(),
+    }
+}
+
+priv fn cipher_need_more() -> CipherDecode {
+    CipherDecode {
+        state: DECODE_NEED_MORE,
+        payload: Vec.new<u8>(),
+        consumed: 0,
+        error: "".clone(),
+    }
+}
+
+// Streaming open: feed whatever bytes have arrived. NEED_MORE only
+// after the decrypted length has been bounds-checked, so a hostile
+// length cannot make the caller buffer towards it. On any error
+// the connection is dead; the sequence number does not advance.
+pub fn PacketCipher.open(mut c: PacketCipher, data: Vec<u8>) -> CipherDecode {
+    if data.len() < 4 { return cipher_need_more() }
+    let key1 = c.key.slice(32, 64)
+    let key2 = c.key.slice(0, 32)
+    let len_plain = match chacha_xor(key1, 0, c.seq, data.slice(0, 4)) {
+        .Ok(v) => v,
+        .Err(e) => return cipher_error(e),
+    }
+    let packet_length = len_plain[0].to_u64() * 16777216
+        + len_plain[1].to_u64() * 65536
+        + len_plain[2].to_u64() * 256 + len_plain[3].to_u64()
+    if packet_length < 6 {
+        return cipher_error("packet_length is too small")
+    }
+    if packet_length > MAX_PACKET_LENGTH {
+        return cipher_error("packet_length exceeds maximum")
+    }
+    if packet_length % 8 != 0 {
+        return cipher_error("packet_length is not a multiple of 8")
+    }
+    let total = 4 + packet_length + 16
+    if data.len() < total { return cipher_need_more() }
+    let sealed = data.slice(0, 4 + packet_length)
+    let tag = data.slice(4 + packet_length, total)
+    let expected = match poly1305_tag(key2, c.seq, sealed) {
+        .Ok(v) => v,
+        .Err(e) => return cipher_error(e),
+    }
+    if !bytes_equal(tag, expected) {
+        return cipher_error("packet authentication failed")
+    }
+    let body = match chacha_xor(
+        key2, 1, c.seq, sealed.slice(4, sealed.len())) {
+        .Ok(v) => v,
+        .Err(e) => return cipher_error(e),
+    }
+    let padding_len = body[0].to_u64()
+    if padding_len < MIN_PADDING {
+        return cipher_error("padding_length is smaller than 4")
+    }
+    if padding_len + 2 > packet_length {
+        return cipher_error("padding_length leaves no payload")
+    }
+    let payload_len = packet_length - 1 - padding_len
+    let payload = body.slice(1, 1 + payload_len)
+    c.seq = (c.seq + 1) % 4294967296
+    c.packets = c.packets + 1
+    c.bytes = c.bytes + total
+    CipherDecode {
+        state: DECODE_OK,
+        payload: payload,
+        consumed: total,
+        error: "".clone(),
+    }
+}
+
+// ---------- Ed25519 identity (host key / user key) ----------
+
+pub struct Ed25519Identity {
+    priv seed: Vec<u8>
+    pub public_blob: Vec<u8>
+}
+
+pub fn identity_from_seed(seed: Vec<u8>) -> Result<Ed25519Identity, str> {
+    if seed.len() != 32 { return .Err("ed25519 seed must be 32 bytes") }
+    if all_zero(seed) { return .Err("ed25519 seed is all zero") }
+    let public = vec_of_32(std.crypto.ed25519_public(arr32(seed)))
+    let blob = match build_host_key_ed25519(public) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(Ed25519Identity { seed: seed.clone(), public_blob: blob })
+}
+
+priv fn identity_sign(
+    identity: Ed25519Identity,
+    data: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    let raw = std.crypto.ed25519_sign_bytes(arr32(identity.seed), data)
+    let sig = Vec.new<u8>()
+    for b in raw { sig.push(b) }
+    build_signature("ssh-ed25519", sig)
+}
+
+// Unencrypted OpenSSH private-key container (PROTOCOL.key) holding
+// one ssh-ed25519 key. Encrypted containers (bcrypt_pbkdf) fail
+// closed: ciphername/kdfname must both be "none".
+pub fn parse_openssh_private_key(text: str) -> Result<Ed25519Identity, str> {
+    let lines = text.split("\n")
+    let body = std.bytes.Bytes.new()
+    let saw_begin = false
+    let saw_end = false
+    for raw_line in lines {
+        let line = raw_line.clone()
+        if line.ends_with("\r") { line = line[0..line.len() - 1].clone() }
+        if line == "-----BEGIN OPENSSH PRIVATE KEY-----" {
+            if saw_begin { return .Err("duplicate private key header") }
+            saw_begin = true
+            continue
+        }
+        if line == "-----END OPENSSH PRIVATE KEY-----" {
+            saw_end = true
+            continue
+        }
+        if line.is_empty() { continue }
+        if !saw_begin || saw_end {
+            return .Err("data outside private key armor")
+        }
+        body.push_str(line)
+    }
+    if !saw_begin || !saw_end {
+        return .Err("private key armor is incomplete")
+    }
+    let armored = match try body.to_str() {
+        .Ok(v) => v,
+        .Err(_) => return .Err("private key armor is not ascii"),
+    }
+    let decoded = match b64_decode(armored) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let magic = bytes_of("openssh-key-v1")
+    magic.push(0)
+    if decoded.len() < magic.len()
+        || !bytes_equal(decoded.slice(0, magic.len()), magic) {
+        return .Err("not an openssh-key-v1 container")
+    }
+    let r = reader_new(decoded.slice(magic.len(), decoded.len()))
+    let cipher = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let kdf = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let kdf_options = match r.string_bytes() {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    if cipher != "none" || kdf != "none" || !kdf_options.is_empty() {
+        return .Err("encrypted private keys are not supported")
+    }
+    let nkeys = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if nkeys != 1 { return .Err("private key container must hold one key") }
+    let public_blob = match r.string_bytes() {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let private_block = match r.string_bytes() {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let p = reader_new(private_block)
+    let check1 = match p.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let check2 = match p.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if check1 != check2 {
+        return .Err("private key checkints do not match")
+    }
+    let key_type = match p.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if key_type != "ssh-ed25519" {
+        return .Err("only ssh-ed25519 private keys are supported")
+    }
+    let public = match p.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let private = match p.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let comment = match p.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if comment.len() > 255 { return .Err("private key comment is too long") }
+    // Padding is the byte sequence 1, 2, 3, ... to a multiple of 8.
+    let pad_start = p.position()
+    let padding = match p.bytes(p.remaining()) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    if (pad_start + padding.len()) % 8 != 0 {
+        return .Err("private block is not padded to a multiple of 8")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= padding.len() { break }
+        if padding[i].to_u64() != i + 1 {
+            return .Err("private block padding is not 1, 2, 3, ...")
+        }
+        i = i + 1
+    }
+    if public.len() != 32 || private.len() != 64 {
+        return .Err("ed25519 key material has the wrong length")
+    }
+    if !bytes_equal(private.slice(32, 64), public) {
+        return .Err("ed25519 private key does not embed its public key")
+    }
+    let identity = match identity_from_seed(private.slice(0, 32)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !bytes_equal(identity.public_blob, public_blob) {
+        return .Err("private key does not match the container public key")
+    }
+    .Ok(identity)
+}
+
+// ---------- host-key signature over the exchange hash ----------
+
+priv fn plain_key_of(key: HostKey) -> HostKey {
+    let plain = key.clone()
+    if is_certificate_algorithm(key.algorithm) {
+        plain.algorithm = cert_base_algorithm(key.algorithm)
+    }
+    plain
+}
+
+pub fn verify_host_signature(
+    negotiated: Negotiated,
+    host_key_blob: Vec<u8>,
+    signature_blob: Vec<u8>,
+    hash: Vec<u8>,
+) -> bool {
+    if hash.len() != 32 { return false }
+    if !negotiated_host_key_matches(negotiated, host_key_blob) {
+        return false
+    }
+    if !negotiated_signature_matches(negotiated, signature_blob) {
+        return false
+    }
+    let key = match parse_host_key(host_key_blob) {
+        .Ok(v) => plain_key_of(v),
+        .Err(_) => return false,
+    }
+    let sig = match parse_signature(signature_blob) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if key.algorithm == "ssh-ed25519" {
+        return verify_ed25519_signature(key, sig, hash)
+    }
+    if key.algorithm == "ssh-rsa" {
+        return verify_rsa_signature(key, sig, hash)
+    }
+    if key.algorithm == "ecdsa-sha2-nistp256"
+        || key.algorithm == "ecdsa-sha2-nistp384"
+        || key.algorithm == "ecdsa-sha2-nistp521" {
+        return verify_ecdsa_signature(key, sig, hash)
+    }
+    false
+}
+
+// ---------- encrypted session ----------
+
+pub struct EncryptedSession {
+    priv send: PacketCipher
+    priv recv: PacketCipher
+    priv session_id: Vec<u8>
+    pub negotiated: Negotiated
+    pub host_key_blob: Vec<u8>
+}
+
+pub fn EncryptedSession.session_id(s: EncryptedSession) -> Vec<u8> {
+    s.session_id.clone()
+}
+
+pub fn EncryptedSession.seal(
+    mut s: EncryptedSession,
+    payload: Vec<u8>,
+    padding: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    s.send.seal(payload, padding)
+}
+
+pub fn EncryptedSession.open(
+    mut s: EncryptedSession,
+    data: Vec<u8>,
+) -> CipherDecode {
+    s.recv.open(data)
+}
+
+pub fn EncryptedSession.needs_rekey(s: EncryptedSession) -> bool {
+    s.send.needs_rekey() || s.recv.needs_rekey()
+}
+
+priv fn check_profile(negotiated: Negotiated) -> Result<u64, str> {
+    if negotiated.kex != "curve25519-sha256"
+        && negotiated.kex != "curve25519-sha256@libssh.org" {
+        return .Err("key exchange is not curve25519-sha256")
+    }
+    if negotiated.encryption_c2s != "chacha20-poly1305@openssh.com"
+        || negotiated.encryption_s2c != "chacha20-poly1305@openssh.com" {
+        return .Err("cipher is not chacha20-poly1305@openssh.com")
+    }
+    if negotiated.compression_c2s != "none"
+        || negotiated.compression_s2c != "none" {
+        return .Err("compression is not none")
+    }
+    if negotiated.host_key == "sk-ssh-ed25519@openssh.com"
+        || negotiated.host_key == "sk-ecdsa-sha2-nistp256@openssh.com" {
+        return .Err("security-key host keys are not supported")
+    }
+    .Ok(1)
+}
+
+// Server-side KEXINIT offer: same profile, strict-kex server marker.
+pub fn server_kexinit(cookie: Vec<u8>) -> KexInit {
+    let k = default_kexinit(cookie)
+    k.kex_algorithms = [
+        "curve25519-sha256".clone(),
+        "kex-strict-s-v00@openssh.com".clone(),
+    ]
+    k
+}
+
+// Client side of the initial key exchange (or a rekey when
+// session_id is the 32-byte id from the first exchange; pass an
+// empty vector for the initial exchange). send_seq/recv_seq are
+// the sequence numbers the first encrypted packets carry: 0 when
+// strict kex is active, otherwise the count of plaintext packets
+// already sent/received including NEWKEYS. The host key must
+// verify against known_hosts (Match or CertAuthority); Unknown,
+// Mismatch and Revoked all abort.
+pub fn client_finish_kex(
+    client_version: str,
+    server_version: str,
+    client_kexinit: Vec<u8>,
+    server_kexinit: Vec<u8>,
+    client_private: Vec<u8>,
+    reply_payload: Vec<u8>,
+    known_hosts: Vec<KnownHost>,
+    host: str,
+    port: u64,
+    now: u64,
+    session_id: Vec<u8>,
+    send_seq: u64,
+    recv_seq: u64,
+) -> Result<EncryptedSession, str> {
+    let client_offer = match parse_kexinit(client_kexinit) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let server_offer = match parse_kexinit(server_kexinit) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let negotiated = match negotiate(client_offer, server_offer) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    match check_profile(negotiated) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let reply = match parse_kex_ecdh_reply(reply_payload) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let verdict = match verify_host_key_at(
+        known_hosts, host, port, reply.host_key_blob, now) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let trusted = match verdict {
+        .Match => true,
+        .CertAuthority => true,
+        .Mismatch => false,
+        .Unknown => false,
+        .Revoked => false,
+    }
+    if !trusted {
+        return .Err("host key is not trusted for ${host}")
+    }
+    let q_c = match curve25519_public_key(client_private) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let shared = match curve25519_shared_secret(client_private, reply.q_s) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let hash = match exchange_hash(
+        client_version, server_version, client_kexinit, server_kexinit,
+        reply.host_key_blob, q_c, reply.q_s, shared) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    if !verify_host_signature(
+        negotiated, reply.host_key_blob, reply.signature_blob, hash) {
+        return .Err("host key signature over exchange hash is invalid")
+    }
+    let sid = if session_id.is_empty() { hash.clone() } else { session_id.clone() }
+    if sid.len() != 32 { return .Err("session id must be 32 bytes") }
+    let keys = match derive_transport_keys(shared, hash, sid) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let send = match packet_cipher(keys.c2s, send_seq) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let recv = match packet_cipher(keys.s2c, recv_seq) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    .Ok(EncryptedSession {
+        send: send,
+        recv: recv,
+        session_id: sid,
+        negotiated: negotiated,
+        host_key_blob: reply.host_key_blob,
+    })
+}
+
+pub struct ServerKexResult {
+    pub reply_payload: Vec<u8>
+    pub session: EncryptedSession
+}
+
+// Server side: verifies the client's offer negotiates to the
+// profile, signs the exchange hash with the Ed25519 host identity
+// and returns the ECDH reply payload plus the encrypted session.
+pub fn server_finish_kex(
+    client_version: str,
+    server_version: str,
+    client_kexinit: Vec<u8>,
+    server_kexinit: Vec<u8>,
+    host_identity: Ed25519Identity,
+    server_private: Vec<u8>,
+    init_payload: Vec<u8>,
+    session_id: Vec<u8>,
+    send_seq: u64,
+    recv_seq: u64,
+) -> Result<ServerKexResult, str> {
+    let client_offer = match parse_kexinit(client_kexinit) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let server_offer = match parse_kexinit(server_kexinit) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let negotiated = match negotiate(client_offer, server_offer) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    match check_profile(negotiated) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if negotiated.host_key != "ssh-ed25519" {
+        return .Err("server host key is ssh-ed25519 only")
+    }
+    let q_c = match parse_kex_ecdh_init(init_payload) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let q_s = match curve25519_public_key(server_private) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let shared = match curve25519_shared_secret(server_private, q_c) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let hash = match exchange_hash(
+        client_version, server_version, client_kexinit, server_kexinit,
+        host_identity.public_blob, q_c, q_s, shared) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let signature_blob = match identity_sign(host_identity, hash) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let reply_payload = match build_kex_ecdh_reply(KexEcdhReply {
+        host_key_blob: host_identity.public_blob.clone(),
+        q_s: q_s,
+        signature_blob: signature_blob,
+    }) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let sid = if session_id.is_empty() { hash.clone() } else { session_id.clone() }
+    if sid.len() != 32 { return .Err("session id must be 32 bytes") }
+    let keys = match derive_transport_keys(shared, hash, sid) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let send = match packet_cipher(keys.s2c, send_seq) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let recv = match packet_cipher(keys.c2s, recv_seq) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    .Ok(ServerKexResult {
+        reply_payload: reply_payload,
+        session: EncryptedSession {
+            send: send,
+            recv: recv,
+            session_id: sid,
+            negotiated: negotiated,
+            host_key_blob: host_identity.public_blob.clone(),
+        },
+    })
+}
+
+// ---------- user authentication (RFC 4252) ----------
+
+pub fn valid_username(user: str) -> bool {
+    if user.is_empty() || user.len() > MAX_USERNAME_LEN { return false }
+    let i: u64 = 0
+    loop {
+        if i >= user.len() { break }
+        let b = user.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+        if !ok { return false }
+        if i == 0 && (b == 45 || b == 46) { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn auth_head(user: str, method: str) -> Result<Vec<u8>, str> {
+    if !valid_username(user) { return .Err("invalid user name") }
+    let out = put_u8(Vec.new<u8>(), MSG_USERAUTH_REQUEST)
+    out = put_string_text(out, user)
+    out = put_string_text(out, "ssh-connection")
+    out = put_string_text(out, method)
+    .Ok(out)
+}
+
+pub fn build_auth_none(user: str) -> Result<Vec<u8>, str> {
+    auth_head(user, "none")
+}
+
+pub fn build_auth_password(
+    user: str,
+    password: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
+        return .Err("password length out of range")
+    }
+    let out = match auth_head(user, "password") {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    out = put_boolean(out, false)
+    out = put_string_bytes(out, password)
+    .Ok(out)
+}
+
+priv fn publickey_algorithm_of(blob: Vec<u8>) -> Result<str, str> {
+    let key = match parse_host_key(blob) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    if key.algorithm != "ssh-ed25519"
+        && key.algorithm != "ssh-ed25519-cert-v01@openssh.com" {
+        return .Err("only ssh-ed25519 publickey auth is supported")
+    }
+    .Ok(key.algorithm)
+}
+
+pub fn build_auth_publickey_query(
+    user: str,
+    public_blob: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    let algorithm = match publickey_algorithm_of(public_blob) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let out = match auth_head(user, "publickey") {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    out = put_boolean(out, false)
+    out = put_string_text(out, algorithm)
+    out = put_string_bytes(out, public_blob)
+    .Ok(out)
+}
+
+// The data a publickey signature covers (RFC 4252 7): the session
+// id binds the signature to this connection, so a captured auth
+// packet cannot be replayed into another session.
+pub fn auth_publickey_signed_data(
+    session_id: Vec<u8>,
+    user: str,
+    algorithm: str,
+    public_blob: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    if session_id.len() != 32 { return .Err("session id must be 32 bytes") }
+    if !valid_username(user) { return .Err("invalid user name") }
+    let want = match publickey_algorithm_of(public_blob) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    if algorithm != want {
+        return .Err("publickey algorithm does not match key blob")
+    }
+    let out = put_string_bytes(Vec.new<u8>(), session_id)
+    out = put_u8(out, MSG_USERAUTH_REQUEST)
+    out = put_string_text(out, user)
+    out = put_string_text(out, "ssh-connection")
+    out = put_string_text(out, "publickey")
+    out = put_boolean(out, true)
+    out = put_string_text(out, algorithm)
+    out = put_string_bytes(out, public_blob)
+    .Ok(out)
+}
+
+pub fn build_auth_publickey(
+    user: str,
+    identity: Ed25519Identity,
+    session_id: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    let data = match auth_publickey_signed_data(
+        session_id, user, "ssh-ed25519", identity.public_blob) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let signature_blob = match identity_sign(identity, data) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let out = match auth_head(user, "publickey") {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    out = put_boolean(out, true)
+    out = put_string_text(out, "ssh-ed25519")
+    out = put_string_bytes(out, identity.public_blob)
+    out = put_string_bytes(out, signature_blob)
+    .Ok(out)
+}
+
+pub struct AuthRequest {
+    pub user: str
+    pub method: str
+    pub password: Vec<u8>
+    pub publickey_algorithm: str
+    pub publickey_blob: Vec<u8>
+    pub has_signature: bool
+    pub signature_blob: Vec<u8>
+}
+
+pub fn parse_auth_request(payload: Vec<u8>) -> Result<AuthRequest, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_USERAUTH_REQUEST {
+        return .Err("payload is not SSH_MSG_USERAUTH_REQUEST")
+    }
+    let user = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if !valid_username(user) { return .Err("invalid user name") }
+    let service = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if service != "ssh-connection" {
+        return .Err("auth service is not ssh-connection")
+    }
+    let method = match r.string_text() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let req = AuthRequest {
+        user: user,
+        method: method.clone(),
+        password: Vec.new<u8>(),
+        publickey_algorithm: "".clone(),
+        publickey_blob: Vec.new<u8>(),
+        has_signature: false,
+        signature_blob: Vec.new<u8>(),
+    }
+    if method == "none" {
+        match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        return .Ok(req)
+    }
+    if method == "password" {
+        let change = match r.boolean() {
+            .Ok(v) => v, .Err(e) => return .Err(e),
+        }
+        if change {
+            return .Err("password change is not supported")
+        }
+        let password = match r.string_bytes() {
+            .Ok(v) => v, .Err(e) => return .Err(e),
+        }
+        match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
+            return .Err("password length out of range")
+        }
+        req.password = password
+        return .Ok(req)
+    }
+    if method == "publickey" {
+        let has_signature = match r.boolean() {
+            .Ok(v) => v, .Err(e) => return .Err(e),
+        }
+        let algorithm = match r.string_text() {
+            .Ok(v) => v, .Err(e) => return .Err(e),
+        }
+        let blob = match r.string_bytes() {
+            .Ok(v) => v, .Err(e) => return .Err(e),
+        }
+        let want = match publickey_algorithm_of(blob) {
+            .Ok(v) => v, .Err(e) => return .Err(e),
+        }
+        if algorithm != want {
+            return .Err("publickey algorithm does not match key blob")
+        }
+        req.publickey_algorithm = algorithm
+        req.publickey_blob = blob
+        req.has_signature = has_signature
+        if has_signature {
+            let signature_blob = match r.string_bytes() {
+                .Ok(v) => v, .Err(e) => return .Err(e),
+            }
+            match parse_signature(signature_blob) {
+                .Ok(_) => {}, .Err(e) => return .Err(e),
+            }
+            req.signature_blob = signature_blob
+        }
+        match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        return .Ok(req)
+    }
+    .Err("auth method is not supported")
+}
+
+// Server-side publickey verification. The presented blob must match
+// an authorized_keys entry exactly and that entry must carry no
+// options (options are policy this layer does not enforce, so an
+// entry with options fails closed instead of being half-applied).
+pub fn verify_auth_publickey(
+    req: AuthRequest,
+    session_id: Vec<u8>,
+    authorized: Vec<AuthorizedKey>,
+) -> bool {
+    if req.method != "publickey" || !req.has_signature { return false }
+    let listed = false
+    for entry in authorized {
+        if entry.options.is_empty()
+            && bytes_equal(entry.key_blob, req.publickey_blob) {
+            listed = true
+        }
+    }
+    if !listed { return false }
+    let data = match auth_publickey_signed_data(
+        session_id, req.user, req.publickey_algorithm, req.publickey_blob) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let key = match parse_host_key(req.publickey_blob) {
+        .Ok(v) => plain_key_of(v),
+        .Err(_) => return false,
+    }
+    let sig = match parse_signature(req.signature_blob) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    verify_ed25519_signature(key, sig, data)
+}
+
+// Constant-time password check. The caller owns credential storage;
+// this compares without early exit and refuses empty credentials.
+pub fn verify_auth_password(
+    req: AuthRequest,
+    expected_user: str,
+    expected_password: Vec<u8>,
+) -> bool {
+    if req.method != "password" { return false }
+    if expected_password.is_empty()
+        || expected_password.len() > MAX_PASSWORD_LEN {
+        return false
+    }
+    if !valid_username(expected_user) { return false }
+    bytes_equal(bytes_of(req.user), bytes_of(expected_user))
+        && bytes_equal(req.password, expected_password)
+}
+
+pub fn build_auth_success() -> Vec<u8> { [52] }
+
+pub fn is_auth_success(payload: Vec<u8>) -> bool {
+    payload.len() == 1 && payload[0].to_u64() == MSG_USERAUTH_SUCCESS
+}
+
+pub fn build_auth_failure(methods: Vec<str>) -> Result<Vec<u8>, str> {
+    for m in methods {
+        if m != "publickey" && m != "password" {
+            return .Err("auth failure advertises an unsupported method")
+        }
+    }
+    let out = put_u8(Vec.new<u8>(), MSG_USERAUTH_FAILURE)
+    out = match put_name_list(out, methods) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    out = put_boolean(out, false)
+    .Ok(out)
+}
+
+pub fn parse_auth_failure(payload: Vec<u8>) -> Result<Vec<str>, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_USERAUTH_FAILURE {
+        return .Err("payload is not SSH_MSG_USERAUTH_FAILURE")
+    }
+    let methods = match r.name_list() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let partial = match r.boolean() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if partial {
+        return .Err("partial auth success is not supported")
+    }
+    .Ok(methods)
+}
+
+pub fn build_auth_pk_ok(
+    algorithm: str,
+    public_blob: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    let want = match publickey_algorithm_of(public_blob) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    if algorithm != want {
+        return .Err("publickey algorithm does not match key blob")
+    }
+    let out = put_u8(Vec.new<u8>(), MSG_USERAUTH_PK_OK)
+    out = put_string_text(out, algorithm)
+    out = put_string_bytes(out, public_blob)
+    .Ok(out)
+}
+
+pub fn parse_auth_pk_ok(payload: Vec<u8>) -> Result<Vec<u8>, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_USERAUTH_PK_OK {
+        return .Err("payload is not SSH_MSG_USERAUTH_PK_OK")
+    }
+    let algorithm = match r.string_text() {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let blob = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let want = match publickey_algorithm_of(blob) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    if algorithm != want {
+        return .Err("publickey algorithm does not match key blob")
+    }
+    .Ok(blob)
+}
+
+// Server-side attempt cap: after MAX_AUTH_ATTEMPTS failures the
+// guard locks and every further attempt must be refused (the
+// caller disconnects). Success also locks the guard shut.
+pub struct AuthGuard {
+    priv failures: u64
+    priv done: bool
+}
+
+pub fn auth_guard() -> AuthGuard {
+    AuthGuard { failures: 0, done: false }
+}
+
+pub fn AuthGuard.locked(g: AuthGuard) -> bool {
+    g.done || g.failures >= MAX_AUTH_ATTEMPTS
+}
+
+pub fn AuthGuard.observe_failure(mut g: AuthGuard) -> bool {
+    if g.locked() { return false }
+    g.failures = g.failures + 1
+    !g.locked()
+}
+
+pub fn AuthGuard.observe_success(mut g: AuthGuard) -> bool {
+    if g.locked() { return false }
+    g.done = true
+    true
+}
+
+// ---------- connection protocol: channels (RFC 4254) ----------
+
+priv fn check_channel_params(window: u64, max_packet: u64) -> Result<u64, str> {
+    if window > MAX_CHANNEL_WINDOW {
+        return .Err("channel window exceeds cap")
+    }
+    if max_packet < 1 || max_packet > MAX_CHANNEL_PACKET {
+        return .Err("channel max packet out of range")
+    }
+    .Ok(1)
+}
+
+priv fn check_channel_id(id: u64) -> Result<u64, str> {
+    if id > 4294967295 { return .Err("channel id exceeds uint32") }
+    .Ok(1)
+}
+
+pub struct ChannelOpen {
+    pub channel_type: str
+    pub sender_channel: u64
+    pub initial_window: u64
+    pub max_packet: u64
+}
+
+pub fn build_channel_open_session(
+    sender_channel: u64,
+    initial_window: u64,
+    max_packet: u64,
+) -> Result<Vec<u8>, str> {
+    match check_channel_id(sender_channel) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    match check_channel_params(initial_window, max_packet) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    let out = put_u8(Vec.new<u8>(), MSG_CHANNEL_OPEN)
+    out = put_string_text(out, "session")
+    out = put_u32(out, sender_channel)
+    out = put_u32(out, initial_window)
+    out = put_u32(out, max_packet)
+    .Ok(out)
+}
+
+pub fn parse_channel_open(payload: Vec<u8>) -> Result<ChannelOpen, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_CHANNEL_OPEN {
+        return .Err("payload is not SSH_MSG_CHANNEL_OPEN")
+    }
+    let channel_type = match r.string_text() {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    if channel_type != "session" {
+        return .Err("only session channels are supported")
+    }
+    let sender = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let window = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let max_packet = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match check_channel_params(window, max_packet) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    .Ok(ChannelOpen {
+        channel_type: channel_type,
+        sender_channel: sender,
+        initial_window: window,
+        max_packet: max_packet,
+    })
+}
+
+pub struct ChannelOpenConfirmation {
+    pub recipient_channel: u64
+    pub sender_channel: u64
+    pub initial_window: u64
+    pub max_packet: u64
+}
+
+pub fn build_channel_open_confirmation(
+    recipient_channel: u64,
+    sender_channel: u64,
+    initial_window: u64,
+    max_packet: u64,
+) -> Result<Vec<u8>, str> {
+    match check_channel_id(recipient_channel) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    match check_channel_id(sender_channel) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    match check_channel_params(initial_window, max_packet) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    let out = put_u8(Vec.new<u8>(), MSG_CHANNEL_OPEN_CONFIRMATION)
+    out = put_u32(out, recipient_channel)
+    out = put_u32(out, sender_channel)
+    out = put_u32(out, initial_window)
+    out = put_u32(out, max_packet)
+    .Ok(out)
+}
+
+pub fn parse_channel_open_confirmation(
+    payload: Vec<u8>,
+) -> Result<ChannelOpenConfirmation, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_CHANNEL_OPEN_CONFIRMATION {
+        return .Err("payload is not SSH_MSG_CHANNEL_OPEN_CONFIRMATION")
+    }
+    let recipient = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let sender = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let window = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let max_packet = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match check_channel_params(window, max_packet) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    .Ok(ChannelOpenConfirmation {
+        recipient_channel: recipient,
+        sender_channel: sender,
+        initial_window: window,
+        max_packet: max_packet,
+    })
+}
+
+pub fn build_channel_open_failure(
+    recipient_channel: u64,
+    reason: u64,
+    description: str,
+) -> Result<Vec<u8>, str> {
+    match check_channel_id(recipient_channel) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    if reason < 1 || reason > 4 {
+        return .Err("channel open failure reason out of range")
+    }
+    if description.len() > 255 {
+        return .Err("channel open failure description is too long")
+    }
+    let out = put_u8(Vec.new<u8>(), MSG_CHANNEL_OPEN_FAILURE)
+    out = put_u32(out, recipient_channel)
+    out = put_u32(out, reason)
+    out = put_string_text(out, description)
+    out = put_string_text(out, "")
+    .Ok(out)
+}
+
+pub struct ChannelRequest {
+    pub recipient_channel: u64
+    pub request_type: str
+    pub want_reply: bool
+    pub command: str
+    pub exit_status: u64
+}
+
+pub fn build_channel_exec(
+    recipient_channel: u64,
+    command: str,
+    want_reply: bool,
+) -> Result<Vec<u8>, str> {
+    match check_channel_id(recipient_channel) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    if command.is_empty() || command.len() > MAX_COMMAND_LEN {
+        return .Err("exec command length out of range")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= command.len() { break }
+        let b = command.byte(i)
+        if b == 0 { return .Err("exec command contains NUL") }
+        i = i + 1
+    }
+    let out = put_u8(Vec.new<u8>(), MSG_CHANNEL_REQUEST)
+    out = put_u32(out, recipient_channel)
+    out = put_string_text(out, "exec")
+    out = put_boolean(out, want_reply)
+    out = put_string_text(out, command)
+    .Ok(out)
+}
+
+pub fn build_channel_shell(
+    recipient_channel: u64,
+    want_reply: bool,
+) -> Result<Vec<u8>, str> {
+    match check_channel_id(recipient_channel) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    let out = put_u8(Vec.new<u8>(), MSG_CHANNEL_REQUEST)
+    out = put_u32(out, recipient_channel)
+    out = put_string_text(out, "shell")
+    out = put_boolean(out, want_reply)
+    .Ok(out)
+}
+
+pub fn build_channel_exit_status(
+    recipient_channel: u64,
+    status: u64,
+) -> Result<Vec<u8>, str> {
+    match check_channel_id(recipient_channel) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    if status > 255 { return .Err("exit status exceeds 255") }
+    let out = put_u8(Vec.new<u8>(), MSG_CHANNEL_REQUEST)
+    out = put_u32(out, recipient_channel)
+    out = put_string_text(out, "exit-status")
+    out = put_boolean(out, false)
+    out = put_u32(out, status)
+    .Ok(out)
+}
+
+// Only exec / shell / exit-status requests parse. pty-req, env,
+// subsystem, signal, window-change and forwarding requests are
+// refused here so a server cannot silently half-handle them; the
+// caller answers CHANNEL_FAILURE or disconnects.
+pub fn parse_channel_request(
+    payload: Vec<u8>,
+) -> Result<ChannelRequest, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_CHANNEL_REQUEST {
+        return .Err("payload is not SSH_MSG_CHANNEL_REQUEST")
+    }
+    let recipient = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let request_type = match r.string_text() {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let want_reply = match r.boolean() {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    let req = ChannelRequest {
+        recipient_channel: recipient,
+        request_type: request_type.clone(),
+        want_reply: want_reply,
+        command: "".clone(),
+        exit_status: 0,
+    }
+    if request_type == "exec" {
+        let command = match r.string_text() {
+            .Ok(v) => v, .Err(e) => return .Err(e),
+        }
+        match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        if command.is_empty() || command.len() > MAX_COMMAND_LEN {
+            return .Err("exec command length out of range")
+        }
+        req.command = command
+        return .Ok(req)
+    }
+    if request_type == "shell" {
+        match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        return .Ok(req)
+    }
+    if request_type == "exit-status" {
+        if want_reply {
+            return .Err("exit-status must not want a reply")
+        }
+        let status = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        if status > 255 { return .Err("exit status exceeds 255") }
+        req.exit_status = status
+        return .Ok(req)
+    }
+    .Err("channel request type is not supported")
+}
+
+pub struct ChannelData {
+    pub recipient_channel: u64
+    pub data: Vec<u8>
+    pub extended: bool
+}
+
+priv fn build_channel_data_msg(
+    msg: u64,
+    recipient_channel: u64,
+    data: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    match check_channel_id(recipient_channel) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    if data.len() > MAX_CHANNEL_PACKET {
+        return .Err("channel data exceeds max packet cap")
+    }
+    let out = put_u8(Vec.new<u8>(), msg)
+    out = put_u32(out, recipient_channel)
+    if msg == MSG_CHANNEL_EXTENDED_DATA {
+        out = put_u32(out, 1)
+    }
+    out = put_string_bytes(out, data)
+    .Ok(out)
+}
+
+pub fn build_channel_data(
+    recipient_channel: u64,
+    data: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    build_channel_data_msg(MSG_CHANNEL_DATA, recipient_channel, data)
+}
+
+pub fn build_channel_extended_data(
+    recipient_channel: u64,
+    data: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    build_channel_data_msg(MSG_CHANNEL_EXTENDED_DATA, recipient_channel, data)
+}
+
+pub fn parse_channel_data(payload: Vec<u8>) -> Result<ChannelData, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_CHANNEL_DATA && msg != MSG_CHANNEL_EXTENDED_DATA {
+        return .Err("payload is not channel data")
+    }
+    let recipient = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg == MSG_CHANNEL_EXTENDED_DATA {
+        let kind = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if kind != 1 {
+            return .Err("extended data type is not stderr")
+        }
+    }
+    let data = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if data.len() > MAX_CHANNEL_PACKET {
+        return .Err("channel data exceeds max packet cap")
+    }
+    .Ok(ChannelData {
+        recipient_channel: recipient,
+        data: data,
+        extended: msg == MSG_CHANNEL_EXTENDED_DATA,
+    })
+}
+
+priv fn build_recipient_msg(
+    msg: u64,
+    recipient_channel: u64,
+) -> Result<Vec<u8>, str> {
+    match check_channel_id(recipient_channel) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    .Ok(put_u32(put_u8(Vec.new<u8>(), msg), recipient_channel))
+}
+
+pub fn build_channel_eof(recipient_channel: u64) -> Result<Vec<u8>, str> {
+    build_recipient_msg(MSG_CHANNEL_EOF, recipient_channel)
+}
+
+pub fn build_channel_close(recipient_channel: u64) -> Result<Vec<u8>, str> {
+    build_recipient_msg(MSG_CHANNEL_CLOSE, recipient_channel)
+}
+
+pub fn build_channel_success(recipient_channel: u64) -> Result<Vec<u8>, str> {
+    build_recipient_msg(MSG_CHANNEL_SUCCESS, recipient_channel)
+}
+
+pub fn build_channel_failure(recipient_channel: u64) -> Result<Vec<u8>, str> {
+    build_recipient_msg(MSG_CHANNEL_FAILURE, recipient_channel)
+}
+
+pub fn parse_recipient_msg(payload: Vec<u8>, want: u64) -> Result<u64, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != want { return .Err("unexpected channel message type") }
+    let recipient = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    .Ok(recipient)
+}
+
+pub fn build_channel_window_adjust(
+    recipient_channel: u64,
+    amount: u64,
+) -> Result<Vec<u8>, str> {
+    match check_channel_id(recipient_channel) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    if amount < 1 || amount > MAX_CHANNEL_WINDOW {
+        return .Err("window adjust amount out of range")
+    }
+    let out = put_u8(Vec.new<u8>(), MSG_CHANNEL_WINDOW_ADJUST)
+    out = put_u32(out, recipient_channel)
+    out = put_u32(out, amount)
+    .Ok(out)
+}
+
+pub fn parse_channel_window_adjust(
+    payload: Vec<u8>,
+) -> Result<ChannelData, str> {
+    let r = reader_new(payload)
+    let msg = match r.u8() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if msg != MSG_CHANNEL_WINDOW_ADJUST {
+        return .Err("payload is not SSH_MSG_CHANNEL_WINDOW_ADJUST")
+    }
+    let recipient = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let amount = match r.u32() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match r.expect_end() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if amount < 1 || amount > MAX_CHANNEL_WINDOW {
+        return .Err("window adjust amount out of range")
+    }
+    // Amount rides in data as 4 big-endian bytes for a uniform
+    // recipient+value shape; window_adjust_amount decodes it.
+    let data = put_u32(Vec.new<u8>(), amount)
+    .Ok(ChannelData {
+        recipient_channel: recipient,
+        data: data,
+        extended: false,
+    })
+}
+
+pub fn window_adjust_amount(adj: ChannelData) -> u64 {
+    if adj.data.len() != 4 { return 0 }
+    adj.data[0].to_u64() * 16777216 + adj.data[1].to_u64() * 65536
+        + adj.data[2].to_u64() * 256 + adj.data[3].to_u64()
+}
+
+// One session channel's flow-control state. Windows are capped at
+// MAX_CHANNEL_WINDOW in both directions; data beyond the peer's
+// window or max packet is refused instead of queued unboundedly.
+pub struct Channel {
+    priv local_id: u64
+    priv remote_id: u64
+    priv send_window: u64
+    priv recv_window: u64
+    priv send_max_packet: u64
+    priv recv_max_packet: u64
+    priv eof_sent: bool
+    priv eof_received: bool
+    priv closed: bool
+}
+
+pub fn channel_new(
+    local_id: u64,
+    remote_id: u64,
+    send_window: u64,
+    send_max_packet: u64,
+    recv_window: u64,
+    recv_max_packet: u64,
+) -> Result<Channel, str> {
+    match check_channel_id(local_id) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match check_channel_id(remote_id) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match check_channel_params(send_window, send_max_packet) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    match check_channel_params(recv_window, recv_max_packet) {
+        .Ok(_) => {}, .Err(e) => return .Err(e),
+    }
+    .Ok(Channel {
+        local_id: local_id,
+        remote_id: remote_id,
+        send_window: send_window,
+        recv_window: recv_window,
+        send_max_packet: send_max_packet,
+        recv_max_packet: recv_max_packet,
+        eof_sent: false,
+        eof_received: false,
+        closed: false,
+    })
+}
+
+pub fn Channel.local_id(c: Channel) -> u64 { c.local_id }
+pub fn Channel.remote_id(c: Channel) -> u64 { c.remote_id }
+pub fn Channel.send_window(c: Channel) -> u64 { c.send_window }
+pub fn Channel.recv_window(c: Channel) -> u64 { c.recv_window }
+pub fn Channel.is_closed(c: Channel) -> bool { c.closed }
+
+pub fn Channel.send_data(
+    mut c: Channel,
+    data: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    if c.closed || c.eof_sent {
+        return .Err("channel is closed for sending")
+    }
+    if data.len() > c.send_max_packet {
+        return .Err("channel data exceeds peer max packet")
+    }
+    if data.len() > c.send_window {
+        return .Err("channel data exceeds peer window")
+    }
+    let payload = match build_channel_data(c.remote_id, data) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    c.send_window = c.send_window - data.len()
+    .Ok(payload)
+}
+
+pub fn Channel.recv_data(mut c: Channel, data: Vec<u8>) -> Result<u64, str> {
+    if c.closed || c.eof_received {
+        return .Err("channel is closed for receiving")
+    }
+    if data.len() > c.recv_max_packet {
+        return .Err("channel data exceeds local max packet")
+    }
+    if data.len() > c.recv_window {
+        return .Err("peer exceeded channel window")
+    }
+    c.recv_window = c.recv_window - data.len()
+    .Ok(data.len())
+}
+
+pub fn Channel.peer_window_adjust(
+    mut c: Channel,
+    amount: u64,
+) -> Result<u64, str> {
+    if c.closed { return .Err("channel is closed") }
+    if amount < 1 || amount > MAX_CHANNEL_WINDOW {
+        return .Err("window adjust amount out of range")
+    }
+    if c.send_window + amount > MAX_CHANNEL_WINDOW {
+        return .Err("channel window would exceed cap")
+    }
+    c.send_window = c.send_window + amount
+    .Ok(c.send_window)
+}
+
+// Replenish the receive window; returns the WINDOW_ADJUST payload
+// to send to the peer.
+pub fn Channel.replenish(
+    mut c: Channel,
+    amount: u64,
+) -> Result<Vec<u8>, str> {
+    if c.closed { return .Err("channel is closed") }
+    if amount < 1 || amount > MAX_CHANNEL_WINDOW {
+        return .Err("window adjust amount out of range")
+    }
+    if c.recv_window + amount > MAX_CHANNEL_WINDOW {
+        return .Err("channel window would exceed cap")
+    }
+    let payload = match build_channel_window_adjust(c.remote_id, amount) {
+        .Ok(v) => v, .Err(e) => return .Err(e),
+    }
+    c.recv_window = c.recv_window + amount
+    .Ok(payload)
+}
+
+pub fn Channel.mark_eof_sent(mut c: Channel) -> Result<Vec<u8>, str> {
+    if c.closed || c.eof_sent {
+        return .Err("channel EOF already sent or closed")
+    }
+    c.eof_sent = true
+    build_channel_eof(c.remote_id)
+}
+
+pub fn Channel.mark_eof_received(mut c: Channel) -> Result<u64, str> {
+    if c.closed || c.eof_received {
+        return .Err("channel EOF already received or closed")
+    }
+    c.eof_received = true
+    .Ok(1)
+}
+
+pub fn Channel.mark_closed(mut c: Channel) -> Result<Vec<u8>, str> {
+    if c.closed { return .Err("channel is already closed") }
+    c.closed = true
+    build_channel_close(c.remote_id)
+}
+
+// Connection-wide channel count cap.
+pub struct ChannelLimiter {
+    priv active: u64
+}
+
+pub fn channel_limiter() -> ChannelLimiter {
+    ChannelLimiter { active: 0 }
+}
+
+pub fn ChannelLimiter.active(l: ChannelLimiter) -> u64 { l.active }
+
+pub fn ChannelLimiter.acquire(mut l: ChannelLimiter) -> Result<u64, str> {
+    if l.active >= MAX_CHANNELS {
+        return .Err("too many channels")
+    }
+    l.active = l.active + 1
+    .Ok(l.active)
+}
+
+pub fn ChannelLimiter.release(mut l: ChannelLimiter) -> Result<u64, str> {
+    if l.active < 1 { return .Err("no active channel to release") }
+    l.active = l.active - 1
+    .Ok(l.active)
+}

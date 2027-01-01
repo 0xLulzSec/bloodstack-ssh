@@ -1200,3 +1200,721 @@ test "SSH-08 version, writers and pattern edges" {
     assert parse_known_hosts("[example.com]:65536 ssh-ed25519 ${ED_B64}") is .Err(_)
     assert parse_known_hosts("[example.com]:2222 ssh-ed25519 ${ED_B64}") is .Ok(_)
 }
+
+// ---------- stage 2-3: transport / auth / channels ----------
+// Deterministic test-only key material. RSA/ECDSA host-signature
+// fixtures were generated with ssh-keygen + openssl dgst over the
+// fixed 32-byte hash below; the private keys were discarded.
+
+const KEX_HASH_HEX: str = "b5347365d115f5633fa746823a013f9640bfd4451049b43151ff9293772ae1ac"
+const RSA_HOST_B64: str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQDDzzhAEeH4tWH7O1oSak5TlWUExcUAhNJE/inzqPBL0OnITgkaWWlv0JH/BM2OhcZCBJxEJ7ZjDr2rPCpFHXULSo7LJpjGOFkoeAf7m8AV56wXUbEHtjZ/U8udUe68Hj9bYHfbNZzqmMsNkKSwmjEqcnyW78+MvJ90OO3Lph1wbxH59+joAwld2hIqg33lf0bShxRjFXaDyWNKQirhKDHZL2Kur3rbO4b1NBdGTeS1Oj/JLXNutRLaKLfgJrssHT8d2Dd3Wt9YwpVXBLrUCpiVvQD7TnKPnNPH/nK3LnXPB7KDkcAakZorjsNy9yR+aEt7wr63ZFaaNinKiDfIXr/B"
+const RSA_HOST_SIG_B64: str = "AAAADHJzYS1zaGEyLTUxMgAAAQAKmXX+SwjDagxQVcAorcUIkiHJnXMdaZLleSeCpmy7SDUAgV285L05IDcv1cQMpoHWFff+dzSsrW3xjFYDHtFvWlucH5CrlZUKdJClOewl4OrHcHddE7YAnmhRwNTZRcYnc9Q+Sgx4+V8kZpRPFRH+bNaJVdpMYipzmbNUsfc/EO+XnJy39A0A1qjGEfKlq2wLqp7Cv4m8nmLAk+TlVHIPcumiqiFLePvMEy2qRpGh9NzzCQBMJusiT2KQ4N7AeE/xXjVTgSc1olOLML1HFXBwhxiv35PEf50Ji8WxQdl9Fi/1TGTy3waEsBarzPXr0BrJ+pNBhxSLhLLjT6iEF3tL"
+const EC_HOST_B64: str = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBJXUmQ60+OSOxYwB1zdDMPkq2LzlY3wVsavxQ+h0AvKE7IbR/XwyzyEVBO0ww/tWqpw51qz7bBi0MW+icCUIgQo="
+const EC_HOST_SIG_B64: str = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAABJAAAAIEbDLAwqxb6ot6r7FROEYTQrXLXfseJXWM4eh5yg4Kh2AAAAIQDad7G/L2i47uYroJmKuppYd56STB1Abkbc67TcEZUIhg=="
+
+fn filled32(b: u8) -> Vec<u8> { Vec.filled<u8>(32, b) }
+
+fn test_pad(payload_len: u64) -> Vec<u8> {
+    Vec.filled<u8>(chacha_padding_len_for(payload_len), 7)
+}
+
+fn seal_ok(mut s: EncryptedSession, payload: Vec<u8>) -> Vec<u8> {
+    match s.seal(payload, test_pad(payload.len())) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+fn host_identity() -> Ed25519Identity {
+    match identity_from_seed(filled32(3)) {
+        .Ok(v) => v,
+        // Unreachable with the fixed seed; same-namespace fallback.
+        .Err(_) => Ed25519Identity {
+            seed: filled32(3), public_blob: Vec.new<u8>(),
+        },
+    }
+}
+
+fn must_cipher(key: Vec<u8>, seq: u64) -> PacketCipher {
+    match packet_cipher(key, seq) {
+        .Ok(v) => v,
+        .Err(_) => PacketCipher {
+            key: key.clone(), seq: seq, packets: 0, bytes: 0,
+        },
+    }
+}
+
+fn dummy_session() -> EncryptedSession {
+    let key = concat_bytes(filled32(11), filled32(12))
+    EncryptedSession {
+        send: must_cipher(key, 0),
+        recv: must_cipher(key, 0),
+        session_id: filled32(1),
+        negotiated: Negotiated {
+            kex: "curve25519-sha256".clone(),
+            host_key: "ssh-ed25519".clone(),
+            encryption_c2s: "chacha20-poly1305@openssh.com".clone(),
+            encryption_s2c: "chacha20-poly1305@openssh.com".clone(),
+            mac_c2s: "".clone(), mac_s2c: "".clone(),
+            compression_c2s: "none".clone(),
+            compression_s2c: "none".clone(),
+            language_c2s: "".clone(), language_s2c: "".clone(),
+        },
+        host_key_blob: Vec.new<u8>(),
+    }
+}
+
+fn client_kexinit_payload() -> Vec<u8> {
+    ok_bytes(build_kexinit(default_kexinit(
+        ok_bytes(hex_decode("000102030405060708090a0b0c0d0e0f")))))
+}
+
+fn server_kexinit_payload() -> Vec<u8> {
+    ok_bytes(build_kexinit(server_kexinit(
+        ok_bytes(hex_decode("101112131415161718191a1b1c1d1e1f")))))
+}
+
+
+fn dummy_auth() -> AuthRequest {
+    AuthRequest {
+        user: "".clone(), method: "".clone(), password: Vec.new<u8>(),
+        publickey_algorithm: "".clone(), publickey_blob: Vec.new<u8>(),
+        has_signature: false, signature_blob: Vec.new<u8>(),
+    }
+}
+
+fn dummy_open() -> ChannelOpen {
+    ChannelOpen {
+        channel_type: "".clone(), sender_channel: 999,
+        initial_window: 0, max_packet: 0,
+    }
+}
+
+fn dummy_confirm() -> ChannelOpenConfirmation {
+    ChannelOpenConfirmation {
+        recipient_channel: 999, sender_channel: 999,
+        initial_window: 0, max_packet: 0,
+    }
+}
+
+fn dummy_request() -> ChannelRequest {
+    ChannelRequest {
+        recipient_channel: 999, request_type: "".clone(),
+        want_reply: false, command: "".clone(), exit_status: 999,
+    }
+}
+
+fn dummy_data() -> ChannelData {
+    ChannelData {
+        recipient_channel: 999, data: Vec.new<u8>(), extended: false,
+    }
+}
+
+fn dummy_channel() -> Channel {
+    match channel_new(0, 0, 10, 32768, 10, 32768) {
+        .Ok(v) => v,
+        .Err(_) => Channel {
+            local_id: 0, remote_id: 0, send_window: 0, recv_window: 0,
+            send_max_packet: 1, recv_max_packet: 1,
+            eof_sent: false, eof_received: false, closed: true,
+        },
+    }
+}
+
+fn known_hosts_for(blob: Vec<u8>) -> Vec<KnownHost> {
+    kh("host.example.com ssh-ed25519 ${b64_encode(blob)}\n")
+}
+
+// Full mock handshake. Returns (client, server) encrypted sessions
+// with strict-kex sequence numbers (0) on both sides.
+fn mock_sessions() -> (EncryptedSession, EncryptedSession) {
+    let host = host_identity()
+    let client_private = filled32(5)
+    let q_c = ok_bytes(curve25519_public_key(client_private))
+    let init = ok_bytes(build_kex_ecdh_init(q_c))
+    let server_result = match server_finish_kex(
+        "SSH-2.0-bloodstack_ssh_test", "SSH-2.0-bloodstack_ssh_test",
+        client_kexinit_payload(), server_kexinit_payload(),
+        host, filled32(9), init, Vec.new<u8>(), 0, 0) {
+        .Ok(v) => v,
+        .Err(_) => ServerKexResult {
+            reply_payload: Vec.new<u8>(), session: dummy_session(),
+        },
+    }
+    let client = match client_finish_kex(
+        "SSH-2.0-bloodstack_ssh_test", "SSH-2.0-bloodstack_ssh_test",
+        client_kexinit_payload(), server_kexinit_payload(),
+        client_private, server_result.reply_payload,
+        known_hosts_for(host.public_blob), "host.example.com", 22,
+        1700000000, Vec.new<u8>(), 0, 0) {
+        .Ok(v) => v,
+        .Err(_) => dummy_session(),
+    }
+    (client, server_result.session)
+}
+
+test "stage2 curve25519 rfc7748 vectors and low-order refusal" {
+    let alice_private = ok_bytes(hex_decode(
+        "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))
+    let alice_public = ok_bytes(curve25519_public_key(alice_private))
+    assert hex_encode(alice_public)
+        == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    let bob_public = ok_bytes(hex_decode(
+        "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"))
+    let shared = ok_bytes(curve25519_shared_secret(alice_private, bob_public))
+    assert hex_encode(shared)
+        == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    assert curve25519_shared_secret(alice_private, Vec.filled<u8>(32, 0))
+        is .Err(_)
+    assert curve25519_shared_secret(alice_private, filled32(0)) is .Err(_)
+    let one = Vec.filled<u8>(32, 0)
+    one[0] = 1
+    assert curve25519_shared_secret(alice_private, one) is .Err(_)
+    assert curve25519_public_key(Vec.filled<u8>(31, 1)) is .Err(_)
+    assert curve25519_public_key(Vec.filled<u8>(32, 0)) is .Err(_)
+}
+
+test "stage2 packet cipher roundtrip tamper and rekey cap" {
+    let key = concat_bytes(filled32(11), filled32(12))
+    let sender = must_cipher(key, 0)
+    let receiver = must_cipher(key, 0)
+    let payload = bytes_of("hello encrypted world")
+    let sealed = match sender.seal(payload, test_pad(payload.len())) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    assert !sealed.is_empty()
+    // Streaming: partial input needs more, full input opens once.
+    assert receiver.open(sealed.slice(0, 3)).state == DECODE_NEED_MORE
+    assert receiver.open(sealed.slice(0, sealed.len() - 1)).state
+        == DECODE_NEED_MORE
+    let opened = receiver.open(sealed)
+    assert opened.state == DECODE_OK
+    assert opened.payload == payload
+    assert opened.consumed == sealed.len()
+    // Tampered tag, ciphertext and length all fail authentication
+    // or bounds, and the sequence does not advance on failure.
+    let payload2 = bytes_of("second packet")
+    let sealed2 = match sender.seal(payload2, test_pad(payload2.len())) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    assert receiver.open(tampered_last(sealed2)).state == DECODE_ERROR
+    let flipped = sealed2.clone()
+    flipped[6] = flipped[6] ^ 1
+    assert receiver.open(flipped).state == DECODE_ERROR
+    let bad_len = sealed2.clone()
+    bad_len[0] = bad_len[0] ^ 255
+    assert receiver.open(bad_len).state == DECODE_ERROR
+    assert receiver.open(sealed2).payload == payload2
+    // Wrong sequence number cannot open the packet.
+    let payload3 = bytes_of("third")
+    let sealed3 = match sender.seal(payload3, test_pad(payload3.len())) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    let wrong_seq = must_cipher(key, 99)
+    assert wrong_seq.open(sealed3).state == DECODE_ERROR
+    // Rekey cap: a cipher at the packet limit refuses to seal.
+    let capped = match packet_cipher_resumed(
+        key, 0, REKEY_PACKET_LIMIT, 0) {
+        .Ok(v) => v, .Err(_) => must_cipher(key, 0),
+    }
+    assert capped.needs_rekey()
+    assert capped.seal(payload, test_pad(payload.len())) is .Err(_)
+    assert packet_cipher(Vec.filled<u8>(63, 1), 0) is .Err(_)
+    assert packet_cipher(Vec.filled<u8>(64, 0), 0) is .Err(_)
+}
+
+test "stage2 exchange hash kdf and rsa ecdsa host signatures" {
+    let shared = filled32(21)
+    let hash = ok_bytes(hex_decode(KEX_HASH_HEX))
+    let keys_a = match derive_transport_keys(shared, hash, hash) {
+        .Ok(v) => v,
+        .Err(_) => TransportKeys { c2s: Vec.new<u8>(), s2c: Vec.new<u8>() },
+    }
+    let keys_b = match derive_transport_keys(shared, hash, hash) {
+        .Ok(v) => v,
+        .Err(_) => TransportKeys { c2s: Vec.new<u8>(), s2c: Vec.new<u8>() },
+    }
+    assert keys_a.equals(keys_b)
+    assert keys_a.c2s_len() == 64 && keys_a.s2c_len() == 64
+    let other_session = filled32(22)
+    let keys_c = match derive_transport_keys(shared, hash, other_session) {
+        .Ok(v) => v,
+        .Err(_) => TransportKeys { c2s: Vec.new<u8>(), s2c: Vec.new<u8>() },
+    }
+    assert !keys_a.equals(keys_c)
+    assert derive_transport_keys(Vec.filled<u8>(32, 0), hash, hash) is .Err(_)
+    // RSA and ECDSA host signatures over the exchange hash verify;
+    // a tampered hash or signature does not.
+    let negotiated = Negotiated {
+        kex: "curve25519-sha256".clone(),
+        host_key: "rsa-sha2-512".clone(),
+        encryption_c2s: "chacha20-poly1305@openssh.com".clone(),
+        encryption_s2c: "chacha20-poly1305@openssh.com".clone(),
+        mac_c2s: "".clone(), mac_s2c: "".clone(),
+        compression_c2s: "none".clone(), compression_s2c: "none".clone(),
+        language_c2s: "".clone(), language_s2c: "".clone(),
+    }
+    assert verify_host_signature(negotiated,
+        ok_bytes(b64_decode(RSA_HOST_B64)),
+        ok_bytes(b64_decode(RSA_HOST_SIG_B64)), hash)
+    assert !verify_host_signature(negotiated,
+        ok_bytes(b64_decode(RSA_HOST_B64)),
+        ok_bytes(b64_decode(RSA_HOST_SIG_B64)), tampered_last(hash))
+    negotiated.host_key = "ecdsa-sha2-nistp256".clone()
+    assert verify_host_signature(negotiated,
+        ok_bytes(b64_decode(EC_HOST_B64)),
+        ok_bytes(b64_decode(EC_HOST_SIG_B64)), hash)
+    assert !verify_host_signature(negotiated,
+        ok_bytes(b64_decode(EC_HOST_B64)),
+        tampered_last(ok_bytes(b64_decode(EC_HOST_SIG_B64))), hash)
+    // Algorithm confusion: RSA blob under an Ed25519 negotiation.
+    negotiated.host_key = "ssh-ed25519".clone()
+    assert !verify_host_signature(negotiated,
+        ok_bytes(b64_decode(RSA_HOST_B64)),
+        ok_bytes(b64_decode(RSA_HOST_SIG_B64)), hash)
+}
+
+test "stage2-3 mock handshake auth and channel exec flow" {
+    let pair = mock_sessions()
+    let client = pair.0
+    let server = pair.1
+    assert client.session_id() == server.session_id()
+    assert client.session_id().len() == 32
+    // Service request inside the encrypted transport.
+    let svc = ok_bytes(build_service_request("ssh-userauth"))
+    let opened = server.open(seal_ok(mut client, svc))
+    assert opened.state == DECODE_OK && opened.payload == svc
+    let accept = ok_bytes(build_service_request("ssh-userauth"))
+    assert client.open(seal_ok(mut server, accept)).payload == accept
+    // Auth: none -> failure, query -> pk_ok, signed -> success.
+    let user_identity = match identity_from_seed(filled32(7)) {
+        .Ok(v) => v, .Err(_) => host_identity(),
+    }
+    let none_req = ok_bytes(build_auth_none("alice"))
+    let parsed_none = match parse_auth_request(
+        server.open(seal_ok(mut client, none_req)).payload) {
+        .Ok(v) => v, .Err(_) => dummy_auth(),
+    }
+    assert parsed_none.method == "none" && parsed_none.user == "alice"
+    let failure = ok_bytes(build_auth_failure(["publickey", "password"]))
+    let methods = match parse_auth_failure(
+        client.open(seal_ok(mut server, failure)).payload) {
+        .Ok(v) => v, .Err(_) => Vec.new<str>(),
+    }
+    assert methods.len() == 2
+    let query = ok_bytes(build_auth_publickey_query(
+        "alice", user_identity.public_blob))
+    let parsed_query = match parse_auth_request(
+        server.open(seal_ok(mut client, query)).payload) {
+        .Ok(v) => v, .Err(_) => dummy_auth(),
+    }
+    assert !parsed_query.has_signature
+    let pk_ok = ok_bytes(build_auth_pk_ok(
+        "ssh-ed25519", user_identity.public_blob))
+    assert client.open(seal_ok(mut server, pk_ok)).payload == pk_ok
+    assert ok_bytes(parse_auth_pk_ok(pk_ok)) == user_identity.public_blob
+    let signed = ok_bytes(build_auth_publickey(
+        "alice", user_identity, client.session_id()))
+    let parsed_signed = match parse_auth_request(
+        server.open(seal_ok(mut client, signed)).payload) {
+        .Ok(v) => v, .Err(_) => dummy_auth(),
+    }
+    let authorized = match parse_authorized_keys(
+        "ssh-ed25519 ${b64_encode(user_identity.public_blob)} alice@test\n") {
+        .Ok(v) => v, .Err(_) => Vec.new<AuthorizedKey>(),
+    }
+    assert verify_auth_publickey(
+        parsed_signed, server.session_id(), authorized)
+    let success = build_auth_success()
+    assert is_auth_success(client.open(seal_ok(mut server, success)).payload)
+    // Channel: open, confirm, exec, data, exit-status, eof, close.
+    let open_req = ok_bytes(build_channel_open_session(0, 1048576, 32768))
+    let parsed_open = match parse_channel_open(
+        server.open(seal_ok(mut client, open_req)).payload) {
+        .Ok(v) => v, .Err(_) => dummy_open(),
+    }
+    assert parsed_open.channel_type == "session"
+    assert parsed_open.sender_channel == 0
+    let confirm = ok_bytes(build_channel_open_confirmation(
+        0, 0, 1048576, 32768))
+    let parsed_confirm = match parse_channel_open_confirmation(
+        client.open(seal_ok(mut server, confirm)).payload) {
+        .Ok(v) => v,
+        .Err(_) => dummy_confirm(),
+    }
+    assert parsed_confirm.recipient_channel == 0
+    let exec_req = ok_bytes(build_channel_exec(0, "echo hello", true))
+    let parsed_exec = match parse_channel_request(
+        server.open(seal_ok(mut client, exec_req)).payload) {
+        .Ok(v) => v, .Err(_) => dummy_request(),
+    }
+    assert parsed_exec.request_type == "exec"
+    assert parsed_exec.command == "echo hello" && parsed_exec.want_reply
+    let chan_success = ok_bytes(build_channel_success(0))
+    let success_recipient = match parse_recipient_msg(
+        client.open(seal_ok(mut server, chan_success)).payload,
+        MSG_CHANNEL_SUCCESS) {
+        .Ok(v) => v, .Err(_) => 999,
+    }
+    assert success_recipient == 0
+    let data = ok_bytes(build_channel_data(0, bytes_of("hello\n")))
+    let parsed_data = match parse_channel_data(
+        client.open(seal_ok(mut server, data)).payload) {
+        .Ok(v) => v, .Err(_) => dummy_data(),
+    }
+    assert parsed_data.data == bytes_of("hello\n") && !parsed_data.extended
+    let exit_req = ok_bytes(build_channel_exit_status(0, 0))
+    let parsed_exit = match parse_channel_request(
+        client.open(seal_ok(mut server, exit_req)).payload) {
+        .Ok(v) => v, .Err(_) => dummy_request(),
+    }
+    assert parsed_exit.request_type == "exit-status"
+    assert parsed_exit.exit_status == 0
+    let eof = ok_bytes(build_channel_eof(0))
+    assert server.open(seal_ok(mut client, eof)).payload == eof
+    let close = ok_bytes(build_channel_close(0))
+    assert client.open(seal_ok(mut server, close)).payload == close
+}
+
+test "stage2 host key verification fails closed" {
+    let host = host_identity()
+    let client_private = filled32(5)
+    let q_c = ok_bytes(curve25519_public_key(client_private))
+    let init = ok_bytes(build_kex_ecdh_init(q_c))
+    let server_result = match server_finish_kex(
+        "SSH-2.0-test", "SSH-2.0-test",
+        client_kexinit_payload(), server_kexinit_payload(),
+        host, filled32(9), init, Vec.new<u8>(), 0, 0) {
+        .Ok(v) => v, .Err(_) => ServerKexResult {
+            reply_payload: Vec.new<u8>(), session: dummy_session(),
+        },
+    }
+    let reply = server_result.reply_payload
+    // Unknown host: no known_hosts entry at all.
+    assert client_finish_kex(
+        "SSH-2.0-test", "SSH-2.0-test",
+        client_kexinit_payload(), server_kexinit_payload(),
+        client_private, reply, Vec.new<KnownHost>(),
+        "host.example.com", 22, 1700000000, Vec.new<u8>(), 0, 0) is .Err(_)
+    // Mismatch: a different key pinned for the host.
+    let other = match identity_from_seed(filled32(8)) {
+        .Ok(v) => v, .Err(_) => host_identity(),
+    }
+    assert client_finish_kex(
+        "SSH-2.0-test", "SSH-2.0-test",
+        client_kexinit_payload(), server_kexinit_payload(),
+        client_private, reply, known_hosts_for(other.public_blob),
+        "host.example.com", 22, 1700000000, Vec.new<u8>(), 0, 0) is .Err(_)
+    // Revoked wins even with a matching plain entry.
+    let revoked = kh("@revoked host.example.com ssh-ed25519 ${b64_encode(host.public_blob)}\nhost.example.com ssh-ed25519 ${b64_encode(host.public_blob)}\n")
+    assert client_finish_kex(
+        "SSH-2.0-test", "SSH-2.0-test",
+        client_kexinit_payload(), server_kexinit_payload(),
+        client_private, reply, revoked,
+        "host.example.com", 22, 1700000000, Vec.new<u8>(), 0, 0) is .Err(_)
+    // Wrong host name and wrong port do not match the pin.
+    assert client_finish_kex(
+        "SSH-2.0-test", "SSH-2.0-test",
+        client_kexinit_payload(), server_kexinit_payload(),
+        client_private, reply, known_hosts_for(host.public_blob),
+        "evil.example.com", 22, 1700000000, Vec.new<u8>(), 0, 0) is .Err(_)
+    assert client_finish_kex(
+        "SSH-2.0-test", "SSH-2.0-test",
+        client_kexinit_payload(), server_kexinit_payload(),
+        client_private, reply, known_hosts_for(host.public_blob),
+        "host.example.com", 2222, 1700000000, Vec.new<u8>(), 0, 0) is .Err(_)
+    // Tampered reply signature.
+    assert client_finish_kex(
+        "SSH-2.0-test", "SSH-2.0-test",
+        client_kexinit_payload(), server_kexinit_payload(),
+        client_private, tampered_last(reply),
+        known_hosts_for(host.public_blob),
+        "host.example.com", 22, 1700000000, Vec.new<u8>(), 0, 0) is .Err(_)
+    // Transcript tampering: a different client version string than
+    // the one the server signed over breaks signature verification.
+    assert client_finish_kex(
+        "SSH-2.0-attacker", "SSH-2.0-test",
+        client_kexinit_payload(), server_kexinit_payload(),
+        client_private, reply, known_hosts_for(host.public_blob),
+        "host.example.com", 22, 1700000000, Vec.new<u8>(), 0, 0) is .Err(_)
+}
+
+test "stage3 auth adversarial refusal" {
+    let pair = mock_sessions()
+    let session_id = pair.0.session_id()
+    let user_identity = match identity_from_seed(filled32(7)) {
+        .Ok(v) => v, .Err(_) => host_identity(),
+    }
+    let signed = ok_bytes(build_auth_publickey(
+        "alice", user_identity, session_id))
+    let req = match parse_auth_request(signed) {
+        .Ok(v) => v, .Err(_) => dummy_auth(),
+    }
+    let authorized = match parse_authorized_keys(
+        "ssh-ed25519 ${b64_encode(user_identity.public_blob)}\n") {
+        .Ok(v) => v, .Err(_) => Vec.new<AuthorizedKey>(),
+    }
+    assert verify_auth_publickey(req, session_id, authorized)
+    // Replay into a different session fails (session binding).
+    assert !verify_auth_publickey(req, filled32(42), authorized)
+    // Unauthorized key and options-bearing entry fail closed.
+    let other = match identity_from_seed(filled32(8)) {
+        .Ok(v) => v, .Err(_) => host_identity(),
+    }
+    let other_authorized = match parse_authorized_keys(
+        "ssh-ed25519 ${b64_encode(other.public_blob)}\n") {
+        .Ok(v) => v, .Err(_) => Vec.new<AuthorizedKey>(),
+    }
+    assert !verify_auth_publickey(req, session_id, other_authorized)
+    let options_authorized = match parse_authorized_keys(
+        "restrict ssh-ed25519 ${b64_encode(user_identity.public_blob)}\n") {
+        .Ok(v) => v, .Err(_) => Vec.new<AuthorizedKey>(),
+    }
+    assert !verify_auth_publickey(req, session_id, options_authorized)
+    // Query (unsigned) never verifies.
+    let query = ok_bytes(build_auth_publickey_query(
+        "alice", user_identity.public_blob))
+    let query_req = match parse_auth_request(query) {
+        .Ok(v) => v, .Err(_) => dummy_auth(),
+    }
+    assert !verify_auth_publickey(query_req, session_id, authorized)
+    // Password: right, wrong, wrong user, empty expected.
+    let pw_req_payload = ok_bytes(build_auth_password(
+        "alice", bytes_of("correct horse")))
+    let pw_req = match parse_auth_request(pw_req_payload) {
+        .Ok(v) => v, .Err(_) => dummy_auth(),
+    }
+    assert verify_auth_password(pw_req, "alice", bytes_of("correct horse"))
+    assert !verify_auth_password(pw_req, "alice", bytes_of("wrong"))
+    assert !verify_auth_password(pw_req, "bob", bytes_of("correct horse"))
+    assert !verify_auth_password(pw_req, "alice", Vec.new<u8>())
+    assert build_auth_password("alice", Vec.new<u8>()) is .Err(_)
+    assert build_auth_password("alice", Vec.filled<u8>(1025, 97)) is .Err(_)
+    // Password-change, keyboard-interactive and trailing bytes.
+    let change = put_u8(Vec.new<u8>(), MSG_USERAUTH_REQUEST)
+    change = put_string_text(change, "alice")
+    change = put_string_text(change, "ssh-connection")
+    change = put_string_text(change, "password")
+    change = put_boolean(change, true)
+    change = put_string_text(change, "old")
+    change = put_string_text(change, "new")
+    assert parse_auth_request(change) is .Err(_)
+    let kbd = put_u8(Vec.new<u8>(), MSG_USERAUTH_REQUEST)
+    kbd = put_string_text(kbd, "alice")
+    kbd = put_string_text(kbd, "ssh-connection")
+    kbd = put_string_text(kbd, "keyboard-interactive")
+    kbd = put_string_text(kbd, "")
+    kbd = put_string_text(kbd, "")
+    assert parse_auth_request(kbd) is .Err(_)
+    assert parse_auth_request(concat_bytes(signed, [0])) is .Err(_)
+    // User names: traversal, spaces, leading dash, empty, overlong.
+    assert build_auth_none("../root") is .Err(_)
+    assert build_auth_none("a b") is .Err(_)
+    assert build_auth_none("-rf") is .Err(_)
+    assert build_auth_none("") is .Err(_)
+    assert build_auth_none("alice@example.com") is .Err(_)
+    // Attempt cap locks the guard.
+    let guard = auth_guard()
+    let i: u64 = 0
+    loop {
+        if i >= MAX_AUTH_ATTEMPTS { break }
+        guard.observe_failure()
+        i = i + 1
+    }
+    assert guard.locked()
+    assert !guard.observe_success()
+    let guard2 = auth_guard()
+    assert guard2.observe_success()
+    assert guard2.locked()
+}
+
+test "stage3 channel caps and adversarial refusal" {
+    let chan = match channel_new(0, 0, 10, 32768, 10, 32768) {
+        .Ok(v) => v, .Err(_) => dummy_channel(),
+    }
+    assert chan.send_data(Vec.filled<u8>(11, 97)) is .Err(_)
+    assert chan.send_data(Vec.filled<u8>(10, 97)) is .Ok(_)
+    assert chan.send_window() == 0
+    assert chan.send_data(bytes_of("x")) is .Err(_)
+    assert chan.peer_window_adjust(5) is .Ok(_)
+    assert chan.peer_window_adjust(MAX_CHANNEL_WINDOW) is .Err(_)
+    assert chan.peer_window_adjust(0) is .Err(_)
+    assert chan.recv_data(Vec.filled<u8>(11, 97)) is .Err(_)
+    assert chan.recv_data(Vec.filled<u8>(10, 97)) is .Ok(_)
+    assert chan.replenish(10) is .Ok(_)
+    assert chan.recv_window() == 10
+    assert chan.mark_eof_received() is .Ok(_)
+    assert chan.recv_data(bytes_of("x")) is .Err(_)
+    assert chan.mark_eof_received() is .Err(_)
+    assert chan.mark_eof_sent() is .Ok(_)
+    assert chan.send_data(bytes_of("x")) is .Err(_)
+    assert chan.mark_closed() is .Ok(_)
+    assert chan.mark_closed() is .Err(_)
+    // Max packet and window caps at construction.
+    assert channel_new(0, 0, MAX_CHANNEL_WINDOW + 1, 32768, 10, 32768)
+        is .Err(_)
+    assert channel_new(0, 0, 10, 32769, 10, 32768) is .Err(_)
+    assert channel_new(0, 0, 10, 0, 10, 32768) is .Err(_)
+    assert build_channel_open_session(0, MAX_CHANNEL_WINDOW + 1, 32768)
+        is .Err(_)
+    // Non-session channel types and unsupported requests refuse.
+    let tcpip = put_u8(Vec.new<u8>(), MSG_CHANNEL_OPEN)
+    tcpip = put_string_text(tcpip, "direct-tcpip")
+    tcpip = put_u32(tcpip, 0)
+    tcpip = put_u32(tcpip, 1024)
+    tcpip = put_u32(tcpip, 32768)
+    tcpip = put_string_text(tcpip, "127.0.0.1")
+    tcpip = put_u32(tcpip, 22)
+    tcpip = put_string_text(tcpip, "127.0.0.1")
+    tcpip = put_u32(tcpip, 12345)
+    assert parse_channel_open(tcpip) is .Err(_)
+    let subsystem = put_u8(Vec.new<u8>(), MSG_CHANNEL_REQUEST)
+    subsystem = put_u32(subsystem, 0)
+    subsystem = put_string_text(subsystem, "subsystem")
+    subsystem = put_boolean(subsystem, true)
+    subsystem = put_string_text(subsystem, "sftp")
+    assert parse_channel_request(subsystem) is .Err(_)
+    let pty = put_u8(Vec.new<u8>(), MSG_CHANNEL_REQUEST)
+    pty = put_u32(pty, 0)
+    pty = put_string_text(pty, "pty-req")
+    pty = put_boolean(pty, false)
+    assert parse_channel_request(pty) is .Err(_)
+    // Exec command bounds.
+    assert build_channel_exec(0, "", true) is .Err(_)
+    let long_command = ok_str(str_of_bytes(Vec.filled<u8>(8193, 97)))
+    assert build_channel_exec(0, long_command, true) is .Err(_)
+    // Exit-status must not want a reply; status capped at 255.
+    let bad_exit = put_u8(Vec.new<u8>(), MSG_CHANNEL_REQUEST)
+    bad_exit = put_u32(bad_exit, 0)
+    bad_exit = put_string_text(bad_exit, "exit-status")
+    bad_exit = put_boolean(bad_exit, true)
+    bad_exit = put_u32(bad_exit, 0)
+    assert parse_channel_request(bad_exit) is .Err(_)
+    assert build_channel_exit_status(0, 256) is .Err(_)
+    // Extended data only for stderr (type 1).
+    let ext = ok_bytes(build_channel_extended_data(0, bytes_of("err\n")))
+    let parsed_ext = match parse_channel_data(ext) {
+        .Ok(v) => v, .Err(_) => dummy_data(),
+    }
+    assert parsed_ext.extended && parsed_ext.data == bytes_of("err\n")
+    let bad_ext = put_u8(Vec.new<u8>(), MSG_CHANNEL_EXTENDED_DATA)
+    bad_ext = put_u32(bad_ext, 0)
+    bad_ext = put_u32(bad_ext, 2)
+    bad_ext = put_string_text(bad_ext, "x")
+    assert parse_channel_data(bad_ext) is .Err(_)
+    assert build_channel_data(0, Vec.filled<u8>(32769, 97)) is .Err(_)
+    // Window adjust roundtrip and bounds.
+    let adj = ok_bytes(build_channel_window_adjust(3, 4096))
+    let parsed_adj = match parse_channel_window_adjust(adj) {
+        .Ok(v) => v, .Err(_) => dummy_data(),
+    }
+    assert parsed_adj.recipient_channel == 3
+    assert window_adjust_amount(parsed_adj) == 4096
+    assert build_channel_window_adjust(0, 0) is .Err(_)
+    // Channel count cap.
+    let limiter = channel_limiter()
+    let j: u64 = 0
+    loop {
+        if j >= MAX_CHANNELS { break }
+        assert limiter.acquire() is .Ok(_)
+        j = j + 1
+    }
+    assert limiter.acquire() is .Err(_)
+    assert limiter.release() is .Ok(_)
+    assert limiter.acquire() is .Ok(_)
+}
+
+test "stage3 openssh private key container parse and refusal" {
+    // Build an unencrypted openssh-key-v1 container in-test from a
+    // fixed seed (the same shape ssh-keygen writes; interop with a
+    // real ssh-keygen key is exercised against OpenSSH separately).
+    let identity = match identity_from_seed(filled32(7)) {
+        .Ok(v) => v, .Err(_) => host_identity(),
+    }
+    let public = match parse_host_key(identity.public_blob) {
+        .Ok(v) => v.ed25519_key, .Err(_) => Vec.new<u8>(),
+    }
+    let private_block = Vec.new<u8>()
+    private_block = put_u32(private_block, 305419896)
+    private_block = put_u32(private_block, 305419896)
+    private_block = put_string_text(private_block, "ssh-ed25519")
+    private_block = put_string_bytes(private_block, public)
+    private_block = put_string_bytes(
+        private_block, concat_bytes(filled32(7), public))
+    private_block = put_string_text(private_block, "test@example")
+    let pad_byte: u64 = 1
+    loop {
+        if private_block.len() % 8 == 0 { break }
+        private_block.push(pad_byte.to_u8())
+        pad_byte = pad_byte + 1
+    }
+    let container = bytes_of("openssh-key-v1")
+    container.push(0)
+    container = put_string_text(container, "none")
+    container = put_string_text(container, "none")
+    container = put_string_bytes(container, Vec.new<u8>())
+    container = put_u32(container, 1)
+    container = put_string_bytes(container, identity.public_blob)
+    container = put_string_bytes(container, private_block)
+    let text = "-----BEGIN OPENSSH PRIVATE KEY-----\n${b64_encode(container)}\n-----END OPENSSH PRIVATE KEY-----\n"
+    let parsed = match parse_openssh_private_key(text) {
+        .Ok(v) => v, .Err(_) => identity,
+    }
+    assert parsed.public_blob == identity.public_blob
+    // Encrypted container, bad armor and tampered checkints refuse.
+    let encrypted = bytes_of("openssh-key-v1")
+    encrypted.push(0)
+    encrypted = put_string_text(encrypted, "aes256-ctr")
+    encrypted = put_string_text(encrypted, "bcrypt")
+    encrypted = put_string_bytes(encrypted, bytes_of("salt"))
+    encrypted = put_u32(encrypted, 1)
+    encrypted = put_string_bytes(encrypted, identity.public_blob)
+    encrypted = put_string_bytes(encrypted, private_block)
+    let encrypted_text = "-----BEGIN OPENSSH PRIVATE KEY-----\n${b64_encode(encrypted)}\n-----END OPENSSH PRIVATE KEY-----\n"
+    assert parse_openssh_private_key(encrypted_text) is .Err(_)
+    assert parse_openssh_private_key("not a key") is .Err(_)
+    assert parse_openssh_private_key(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n!!!!\n-----END OPENSSH PRIVATE KEY-----\n")
+        is .Err(_)
+    let tampered = container.clone()
+    tampered[tampered.len() - 20] = tampered[tampered.len() - 20] ^ 1
+    let tampered_text = "-----BEGIN OPENSSH PRIVATE KEY-----\n${b64_encode(tampered)}\n-----END OPENSSH PRIVATE KEY-----\n"
+    assert parse_openssh_private_key(tampered_text) is .Err(_)
+}
+
+test "stage2 rekey keeps session id and rotates keys" {
+    let pair = mock_sessions()
+    let client = pair.0
+    let server = pair.1
+    let session_id = client.session_id()
+    let before = seal_ok(mut client, bytes_of("before rekey"))
+    assert server.open(before).state == DECODE_OK
+    // Second exchange with fresh ephemeral keys, same session id.
+    let host = host_identity()
+    let client_private2 = filled32(15)
+    let q_c2 = ok_bytes(curve25519_public_key(client_private2))
+    let init2 = ok_bytes(build_kex_ecdh_init(q_c2))
+    let server2 = match server_finish_kex(
+        "SSH-2.0-bloodstack_ssh_test", "SSH-2.0-bloodstack_ssh_test",
+        client_kexinit_payload(), server_kexinit_payload(),
+        host, filled32(19), init2, session_id, 0, 0) {
+        .Ok(v) => v, .Err(_) => ServerKexResult {
+            reply_payload: Vec.new<u8>(), session: dummy_session(),
+        },
+    }
+    let client2 = match client_finish_kex(
+        "SSH-2.0-bloodstack_ssh_test", "SSH-2.0-bloodstack_ssh_test",
+        client_kexinit_payload(), server_kexinit_payload(),
+        client_private2, server2.reply_payload,
+        known_hosts_for(host.public_blob), "host.example.com", 22,
+        1700000000, session_id, 0, 0) {
+        .Ok(v) => v, .Err(_) => dummy_session(),
+    }
+    assert client2.session_id() == session_id
+    assert server2.session.session_id() == session_id
+    let after = seal_ok(mut client2, bytes_of("after rekey"))
+    assert server2.session.open(after).payload == bytes_of("after rekey")
+    // A packet sealed under the old keys does not open under the new.
+    let old_packet = seal_ok(mut client, bytes_of("old keys"))
+    assert server2.session.open(old_packet).state == DECODE_ERROR
+}

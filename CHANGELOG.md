@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Stage 2–3 transport/auth/channels (`session.blood`): a working
+  SSH client and server profile — `curve25519-sha256` key exchange
+  with exchange hash, KDF and rekeying, `chacha20-poly1305@openssh.com`
+  encrypted packet cipher (OpenSSH alignment and key split),
+  strict-kex sequence handling, host-key verification fail-closed
+  on unknown/mismatch/revoked (Ed25519, RSA, ECDSA and host
+  certificates), password and Ed25519 publickey authentication
+  (unencrypted OpenSSH private-key containers; encrypted ones fail
+  closed), and session channels with exec/shell, capped windows,
+  data/stderr, exit-status, EOF/close. `examples/` is now a real
+  TCP client/server; interop is verified against OpenSSH in both
+  directions and wired into `ci-smoke.sh` when OpenSSH is present.
+  Merged `main` (Blood 0.0.29 pin, v0.1.1) into `hardening/qc-pass`;
+  the pinned `actions/checkout` SHA is kept.
+
 - RSA/ECDSA certificate authorities now verify:
   `verify_host_certificate` accepts Ed25519, RSA
   (`rsa-sha2-256/512`, 2048–8192-bit modulus) and ECDSA
@@ -39,6 +54,14 @@
   lines are handled (`parse_version_exchange`);
   `build_disconnect`/`build_service_request` return `Result` and
   refuse out-of-range values; packet block sizes are 8/16/32 only.
+
+## [0.1.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.1.0] - 2026-12-31
 
 - Audit fix: `mpint` zero must be the empty string (`[0x00]`
   rejected); RSA `e`/`n` and ECDSA signature `r`/`s` reject

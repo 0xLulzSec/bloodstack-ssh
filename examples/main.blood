@@ -1,59 +1,898 @@
 namespace bloodstack_ssh
 
-// Demo: build a KEXINIT, frame it as a packet, decode it back,
-// negotiate against a server-shaped offer, and verify a host key
-// against a known_hosts entry by fingerprint and verdict.
+// Runnable stage 2-3 demo: a real SSH client and a one-connection
+// SSH server over TCP, speaking curve25519-sha256 +
+// chacha20-poly1305@openssh.com, Ed25519 publickey or password
+// auth, and a session channel with exec.
+//
+//   blood run -- client <ip|localhost> <port> <user> <keyfile|-> \
+//       <known_hosts_file> <command>
+//       (password auth when BLOOD_SSH_PASSWORD is set; keyfile "-")
+//   blood run -- server <port> <host_keyfile> <authorized_keys_file> <user>
+//       (also accepts BLOOD_SSH_PASSWORD password auth for <user>)
+//   blood run            (stage 1 codec demo)
+//
+// The server does not execute the command: it answers exec with a
+// canned line naming the command and exit-status 0. It is an
+// interop demo, not a shell. The client refuses unknown/mismatched
+// host keys: the known_hosts file must pin the server key.
 
-pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let cookie = match hex_decode("000102030405060708090a0b0c0d0e0f") { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+const CLIENT_VERSION: str = "SSH-2.0-bloodstack_ssh_0.1"
+const SERVER_VERSION: str = "SSH-2.0-bloodstack_ssh_0.1"
+
+struct Conn {
+    fd: std.os.Fd
+    buffer: Vec<u8>
+}
+
+fn conn_fill(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let start_ns = std.sys.Clock.wall().ns
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv(c.fd, mut chunk)?)
+        } catch { e => .Err(e) }
+        match got {
+            .Ok(n) => {
+                if n == 0 { return false }
+                for b in chunk.into_vec() { c.buffer.push(b) }
+                return true
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return false }
+                if (std.sys.Clock.wall().ns - start_ns) / 1000000 >= 15000 {
+                    return false
+                }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+        }
+    }
+}
+
+fn conn_send(mut c: Conn, bytes: Vec<u8>) -> bool
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let data = std.bytes.Bytes.from_vec(bytes.clone())
+    let offset: u64 = 0
+    let start_ns = std.sys.Clock.wall().ns
+    loop {
+        if offset >= data.len() { return true }
+        let sent: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(c.fd, data, offset)?)
+        } catch { e => .Err(e) }
+        match sent {
+            .Ok(n) => {
+                if n == 0 { return false }
+                offset = offset + n
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return false }
+                if (std.sys.Clock.wall().ns - start_ns) / 1000000 >= 15000 {
+                    return false
+                }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+        }
+    }
+}
+
+fn random_padding(payload_len: u64) -> Vec<u8>
+    needs { std.sys.Random } fails { std.os.Errno }
+{
+    std.sys.Random.bytes(padding_len_for(payload_len, 8))?
+}
+
+fn random_chacha_padding(payload_len: u64) -> Vec<u8>
+    needs { std.sys.Random } fails { std.os.Errno }
+{
+    std.sys.Random.bytes(chacha_padding_len_for(payload_len))?
+}
+
+fn conn_send_plain(mut c: Conn, payload: Vec<u8>) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.os.Errno }
+{
+    let packet = match encode_packet(payload, random_padding(payload.len())?) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    conn_send(mut c, packet)
+}
+
+// Returns payload, or empty on EOF/error (payloads are never empty).
+fn conn_recv_plain(mut c: Conn) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    loop {
+        let decoded = try_decode_packet(c.buffer)
+        if decoded.state == DECODE_OK {
+            c.buffer = c.buffer.slice(decoded.consumed, c.buffer.len())
+            return decoded.payload
+        }
+        if decoded.state == DECODE_ERROR { return Vec.new<u8>() }
+        if !conn_fill(mut c) { return Vec.new<u8>() }
+    }
+}
+
+fn conn_send_encrypted(
+    mut c: Conn,
+    mut session: EncryptedSession,
+    payload: Vec<u8>,
+) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.os.Errno }
+{
+    let sealed = match session.seal(payload, random_chacha_padding(payload.len())?) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    conn_send(mut c, sealed)
+}
+
+fn conn_recv_encrypted(
+    mut c: Conn,
+    mut session: EncryptedSession,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let decoded = session.open(c.buffer)
+        if decoded.state == DECODE_OK {
+            c.buffer = c.buffer.slice(decoded.consumed, c.buffer.len())
+            return decoded.payload
+        }
+        if decoded.state == DECODE_ERROR { return Vec.new<u8>() }
+        if !conn_fill(mut c) { return Vec.new<u8>() }
+    }
+}
+
+// Read the peer identification string (with any banner lines),
+// leaving packet bytes buffered. Returns the version line without
+// CRLF, or empty on failure.
+fn conn_read_version(mut c: Conn) -> str
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let text = std.bytes.Bytes.new()
+    loop {
+        // Find a CRLF in the buffer.
+        let i: u64 = 0
+        let found = false
+        let line_end: u64 = 0
+        loop {
+            if i + 1 >= c.buffer.len() { break }
+            if c.buffer[i] == 13 && c.buffer[i + 1] == 10 {
+                found = true
+                line_end = i
+                break
+            }
+            i = i + 1
+        }
+        if !found {
+            if c.buffer.len() > 8192 { return "".clone() }
+            if !conn_fill(mut c) { return "".clone() }
+            continue
+        }
+        let line_bytes = c.buffer.slice(0, line_end + 2)
+        c.buffer = c.buffer.slice(line_end + 2, c.buffer.len())
+        for b in line_bytes { text.push_byte(b) }
+        let is_ssh = line_bytes.len() >= 4
+            && line_bytes[0] == 83 && line_bytes[1] == 83
+            && line_bytes[2] == 72 && line_bytes[3] == 45
+        if is_ssh {
+            let exchange = match try text.to_str() {
+                .Ok(v) => v,
+                .Err(_) => return "".clone(),
+            }
+            match parse_version_exchange(exchange) {
+                .Ok(_) => {},
+                .Err(_) => return "".clone(),
+            }
+            let line = match str_of_bytes(line_bytes.slice(0, line_end)) {
+                .Ok(v) => v,
+                .Err(_) => return "".clone(),
+            }
+            return line
+        }
+        if text.len() > 8192 { return "".clone() }
+    }
+}
+
+fn arg_or(index: u64, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.arg(index) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+fn env_or(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn parse_port(text: str) -> u64 {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    match parsed {
+        .Some(v) => if v >= 1 && v <= 65535 { v } else { 0 },
+        .None => 0,
+    }
+}
+
+fn read_file_text(path: str) -> str needs { std.sys.Fs } {
+    let got: Option<str> = try std.sys.Fs.read_text(path)
+    match got {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn fail_msg(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodstack-ssh: ${message}")
+    1
+}
+
+// Skip transport-level noise a peer may send between the messages
+// we wait for; answer global requests that want a reply with
+// failure. Returns the next substantive payload or empty.
+fn next_payload(
+    mut c: Conn,
+    mut session: EncryptedSession,
+) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.os.Errno }
+{
+    loop {
+        let payload = conn_recv_encrypted(mut c, mut session)
+        if payload.is_empty() { return payload }
+        let msg = payload[0].to_u64()
+        if msg == MSG_IGNORE || msg == MSG_DEBUG || msg == 7 {
+            continue
+        }
+        if msg == 80 {
+            // SSH_MSG_GLOBAL_REQUEST: string name, boolean want-reply.
+            let r = reader_new(payload)
+            match r.u8() { .Ok(_) => {}, .Err(_) => return Vec.new<u8>() }
+            match r.string_text() {
+                .Ok(_) => {}, .Err(_) => return Vec.new<u8>(),
+            }
+            let want_reply = match r.boolean() {
+                .Ok(v) => v, .Err(_) => return Vec.new<u8>(),
+            }
+            if want_reply {
+                if !conn_send_encrypted(mut c, mut session, [82])? {
+                    return Vec.new<u8>()
+                }
+            }
+            continue
+        }
+        return payload
+    }
+}
+
+fn run_client() -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random,
+        std.sys.Env, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError }
+{
+    let host = arg_or(1, "")
+    let port = parse_port(arg_or(2, ""))
+    let user = arg_or(3, "")
+    let keyfile = arg_or(4, "-")
+    let known_hosts_file = arg_or(5, "")
+    let command = arg_or(6, "")
+    if host.is_empty() || port == 0 || user.is_empty()
+        || command.is_empty() {
+        return fail_msg("usage: client <ip|localhost> <port> <user> <keyfile|-> <known_hosts_file> <command>")
+    }
+    let password = env_or("BLOOD_SSH_PASSWORD")
+    let parsed_addr: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(host, port.to_u16())
+    let addr = if host == "localhost" {
+        std.sys.SocketAddr.localhost(port.to_u16())
+    } else {
+        match parsed_addr {
+            .Some(v) => v,
+            .None => return fail_msg("host must be an IP address or localhost"),
+        }
+    }
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(v) => v,
+        .Err(_) => return fail_msg("connect failed"),
+    }
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    let conn = Conn { fd: fd, buffer: Vec.new<u8>() }
+    defer std.sys.Net.close_quiet(move conn.fd)
+    if !conn_send(mut conn, bytes_of("${CLIENT_VERSION}\r\n")) {
+        return fail_msg("send version failed")
+    }
+    let server_version = conn_read_version(mut conn)
+    if server_version.is_empty() {
+        return fail_msg("no server identification string")
+    }
+    let cookie = std.sys.Random.bytes(16)?
+    let client_kexinit = match build_kexinit(default_kexinit(cookie)) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    if !conn_send_plain(mut conn, client_kexinit)? {
+        return fail_msg("send kexinit failed")
+    }
+    let server_kexinit = conn_recv_plain(mut conn)
+    if server_kexinit.is_empty() {
+        return fail_msg("no server kexinit")
+    }
+    let server_offer = match parse_kexinit(server_kexinit) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    let client_offer = default_kexinit(cookie)
+    let strict = strict_kex_active(client_offer, server_offer)
+    let ephemeral = std.sys.Random.bytes(32)?
+    let q_c = match curve25519_public_key(ephemeral) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    let init = match build_kex_ecdh_init(q_c) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    if !conn_send_plain(mut conn, init)? {
+        return fail_msg("send kex init failed")
+    }
+    let reply = conn_recv_plain(mut conn)
+    if reply.is_empty() { return fail_msg("no kex reply") }
+    let known_hosts_text = read_file_text(known_hosts_file)
+    let known_hosts = match parse_known_hosts(known_hosts_text) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    let now = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    let seq: u64 = if strict { 0 } else { 3 }
+    let session = match client_finish_kex(
+        CLIENT_VERSION, server_version, client_kexinit, server_kexinit,
+        ephemeral, reply, known_hosts, host, port, now,
+        Vec.new<u8>(), seq, seq) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    if !conn_send_plain(mut conn, build_newkeys())? {
+        return fail_msg("send newkeys failed")
+    }
+    let server_newkeys = conn_recv_plain(mut conn)
+    if !is_newkeys(server_newkeys) {
+        return fail_msg("server did not send NEWKEYS")
+    }
+    // Authentication.
+    let service = match build_service_request("ssh-userauth") {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    if !conn_send_encrypted(mut conn, mut session, service)? {
+        return fail_msg("send service request failed")
+    }
+    let accept = next_payload(mut conn, mut session)?
+    match parse_service_accept(accept) {
+        .Ok(_) => {},
+        .Err(_) => return fail_msg("userauth service not accepted"),
+    }
+    let none_req = match build_auth_none(user) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    if !conn_send_encrypted(mut conn, mut session, none_req)? {
+        return fail_msg("send auth none failed")
+    }
+    let none_reply = next_payload(mut conn, mut session)?
+    if is_auth_success(none_reply) {
+        return fail_msg("server accepted none auth; refusing")
+    }
+    match parse_auth_failure(none_reply) {
+        .Ok(_) => {},
+        .Err(_) => return fail_msg("unexpected reply to auth none"),
+    }
+    if !password.is_empty() {
+        let pw_req = match build_auth_password(user, bytes_of(password)) {
+            .Ok(v) => v,
+            .Err(e) => return fail_msg(e),
+        }
+        if !conn_send_encrypted(mut conn, mut session, pw_req)? {
+            return fail_msg("send password auth failed")
+        }
+        let pw_reply = next_payload(mut conn, mut session)?
+        if !is_auth_success(pw_reply) {
+            return fail_msg("password authentication failed")
+        }
+    } else {
+        let key_text = read_file_text(keyfile)
+        let identity = match parse_openssh_private_key(key_text) {
+            .Ok(v) => v,
+            .Err(e) => return fail_msg(e),
+        }
+        let query = match build_auth_publickey_query(
+            user, identity.public_blob) {
+            .Ok(v) => v,
+            .Err(e) => return fail_msg(e),
+        }
+        if !conn_send_encrypted(mut conn, mut session, query)? {
+            return fail_msg("send publickey query failed")
+        }
+        let query_reply = next_payload(mut conn, mut session)?
+        match parse_auth_pk_ok(query_reply) {
+            .Ok(_) => {},
+            .Err(_) => return fail_msg("public key not accepted by server"),
+        }
+        let signed = match build_auth_publickey(
+            user, identity, session.session_id()) {
+            .Ok(v) => v,
+            .Err(e) => return fail_msg(e),
+        }
+        if !conn_send_encrypted(mut conn, mut session, signed)? {
+            return fail_msg("send publickey auth failed")
+        }
+        let signed_reply = next_payload(mut conn, mut session)?
+        if !is_auth_success(signed_reply) {
+            return fail_msg("publickey authentication failed")
+        }
+    }
+    // Session channel + exec.
+    let open_req = match build_channel_open_session(0, 1048576, 32768) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    if !conn_send_encrypted(mut conn, mut session, open_req)? {
+        return fail_msg("send channel open failed")
+    }
+    let confirm_payload = next_payload(mut conn, mut session)?
+    let confirm = match parse_channel_open_confirmation(confirm_payload) {
+        .Ok(v) => v,
+        .Err(_) => return fail_msg("channel open refused"),
+    }
+    let remote = confirm.sender_channel
+    let exec_req = match build_channel_exec(remote, command, true) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    if !conn_send_encrypted(mut conn, mut session, exec_req)? {
+        return fail_msg("send exec failed")
+    }
+    let exit_status: u64 = 0
+    let saw_exit = false
+    loop {
+        let payload = next_payload(mut conn, mut session)?
+        if payload.is_empty() { break }
+        let msg = payload[0].to_u64()
+        if msg == MSG_CHANNEL_SUCCESS {
+            continue
+        }
+        if msg == MSG_CHANNEL_FAILURE {
+            return fail_msg("exec request refused")
+        }
+        if msg == MSG_CHANNEL_DATA || msg == MSG_CHANNEL_EXTENDED_DATA {
+            let data = match parse_channel_data(payload) {
+                .Ok(v) => v,
+                .Err(e) => return fail_msg(e),
+            }
+            if data.extended {
+                std.sys.Stdio.write_err_bytes(data.data)?
+            } else {
+                std.sys.Stdio.write_out(data.data)?
+            }
+            continue
+        }
+        if msg == MSG_CHANNEL_REQUEST {
+            let req = match parse_channel_request(payload) {
+                .Ok(v) => v,
+                .Err(_) => continue,
+            }
+            if req.request_type == "exit-status" {
+                exit_status = req.exit_status
+                saw_exit = true
+            }
+            continue
+        }
+        if msg == MSG_CHANNEL_EOF {
+            continue
+        }
+        if msg == MSG_CHANNEL_CLOSE {
+            let close_reply = match build_channel_close(remote) {
+                .Ok(v) => v,
+                .Err(_) => Vec.new<u8>(),
+            }
+            conn_send_encrypted(mut conn, mut session, close_reply)?
+            break
+        }
+        if msg == MSG_CHANNEL_WINDOW_ADJUST {
+            continue
+        }
+        return fail_msg("unexpected channel message ${msg}")
+    }
+    if !saw_exit {
+        return fail_msg("connection closed without exit-status")
+    }
+    exit_status.to_u8()
+}
+
+fn run_server() -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random,
+        std.sys.Env, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError }
+{
+    let port = parse_port(arg_or(1, ""))
+    let host_keyfile = arg_or(2, "")
+    let authorized_file = arg_or(3, "")
+    let user = arg_or(4, "")
+    if port == 0 || host_keyfile.is_empty() || user.is_empty() {
+        return fail_msg("usage: server <port> <host_keyfile> <authorized_keys_file> <user>")
+    }
+    let password = env_or("BLOOD_SSH_PASSWORD")
+    let host_key_text = read_file_text(host_keyfile)
+    let host_identity = match parse_openssh_private_key(host_key_text) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    let authorized = match parse_authorized_keys(
+        read_file_text(authorized_file)) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(port.to_u16()),
+        std.sys.ListenOptions {}) {
+        .Ok(v) => v,
+        .Err(_) => return fail_msg("listen failed"),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("bloodstack-ssh server listening on ${port}")
+    let fd = match try std.sys.Net.accept(listener) {
+        .Ok(v) => v,
+        .Err(_) => return fail_msg("accept failed"),
+    }
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    let conn = Conn { fd: fd, buffer: Vec.new<u8>() }
+    defer std.sys.Net.close_quiet(move conn.fd)
+    if !conn_send(mut conn, bytes_of("${SERVER_VERSION}\r\n")) {
+        return fail_msg("send version failed")
+    }
+    let client_version = conn_read_version(mut conn)
+    if client_version.is_empty() {
+        return fail_msg("no client identification string")
+    }
+    let cookie = std.sys.Random.bytes(16)?
+    let server_kexinit_bytes = match build_kexinit(server_kexinit(cookie)) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    if !conn_send_plain(mut conn, server_kexinit_bytes)? {
+        return fail_msg("send kexinit failed")
+    }
+    let client_kexinit = conn_recv_plain(mut conn)
+    if client_kexinit.is_empty() {
+        return fail_msg("no client kexinit")
+    }
+    let client_offer = match parse_kexinit(client_kexinit) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    let strict = strict_kex_active(client_offer, server_kexinit(cookie))
+    let init = conn_recv_plain(mut conn)
+    if init.is_empty() { return fail_msg("no kex init") }
+    let ephemeral = std.sys.Random.bytes(32)?
+    let seq: u64 = if strict { 0 } else { 3 }
+    let result = match server_finish_kex(
+        client_version, SERVER_VERSION, client_kexinit, server_kexinit_bytes,
+        host_identity, ephemeral, init, Vec.new<u8>(), seq, seq) {
+        .Ok(v) => v,
+        .Err(e) => return fail_msg(e),
+    }
+    let session = result.session
+    if !conn_send_plain(mut conn, result.reply_payload)? {
+        return fail_msg("send kex reply failed")
+    }
+    if !conn_send_plain(mut conn, build_newkeys())? {
+        return fail_msg("send newkeys failed")
+    }
+    let client_newkeys = conn_recv_plain(mut conn)
+    if !is_newkeys(client_newkeys) {
+        return fail_msg("client did not send NEWKEYS")
+    }
+    // Service + auth loop, capped by AuthGuard.
+    let guard = auth_guard()
+    let authed = false
+    loop {
+        if authed { break }
+        let payload = next_payload(mut conn, mut session)?
+        if payload.is_empty() { return fail_msg("connection closed during auth") }
+        let msg = payload[0].to_u64()
+        if msg == MSG_SERVICE_REQUEST {
+            let r = reader_new(payload)
+            match r.u8() { .Ok(_) => {}, .Err(_) => return fail_msg("bad service") }
+            let service = match r.string_text() {
+                .Ok(v) => v,
+                .Err(_) => return fail_msg("bad service request"),
+            }
+            if service != "ssh-userauth" {
+                return fail_msg("unknown service ${service}")
+            }
+            let accept = put_u8(Vec.new<u8>(), MSG_SERVICE_ACCEPT)
+            accept = put_string_text(accept, "ssh-userauth")
+            if !conn_send_encrypted(mut conn, mut session, accept)? {
+                return fail_msg("send service accept failed")
+            }
+            continue
+        }
+        if msg != MSG_USERAUTH_REQUEST {
+            return fail_msg("unexpected message ${msg} during auth")
+        }
+        let req = match parse_auth_request(payload) {
+            .Ok(v) => v,
+            .Err(_) => {
+                if !guard.observe_failure() {
+                    return fail_msg("too many auth attempts")
+                }
+                let failure = match build_auth_failure(
+                    ["publickey", "password"]) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_msg(e),
+                }
+                if !conn_send_encrypted(mut conn, mut session, failure)? {
+                    return fail_msg("send auth failure failed")
+                }
+                continue
+            }
+        }
+        if req.method == "none" {
+            let failure = match build_auth_failure(
+                ["publickey", "password"]) {
+                .Ok(v) => v,
+                .Err(e) => return fail_msg(e),
+            }
+            if !conn_send_encrypted(mut conn, mut session, failure)? {
+                return fail_msg("send auth failure failed")
+            }
+            continue
+        }
+        if req.method == "publickey" && !req.has_signature {
+            let listed = false
+            for entry in authorized {
+                if entry.options.is_empty()
+                    && bytes_equal(entry.key_blob, req.publickey_blob) {
+                    listed = true
+                }
+            }
+            if listed && req.user == user {
+                let pk_ok = match build_auth_pk_ok(
+                    req.publickey_algorithm, req.publickey_blob) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_msg(e),
+                }
+                if !conn_send_encrypted(mut conn, mut session, pk_ok)? {
+                    return fail_msg("send pk_ok failed")
+                }
+            } else {
+                let failure = match build_auth_failure(
+                    ["publickey", "password"]) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_msg(e),
+                }
+                if !conn_send_encrypted(mut conn, mut session, failure)? {
+                    return fail_msg("send auth failure failed")
+                }
+            }
+            continue
+        }
+        let ok = if req.method == "publickey" {
+            req.user == user
+                && verify_auth_publickey(
+                    req, session.session_id(), authorized)
+        } else if req.method == "password" && !password.is_empty() {
+            verify_auth_password(req, user, bytes_of(password))
+        } else {
+            false
+        }
+        if ok {
+            if !guard.observe_success() {
+                return fail_msg("auth guard locked")
+            }
+            if !conn_send_encrypted(
+                mut conn, mut session, build_auth_success())? {
+                return fail_msg("send auth success failed")
+            }
+            authed = true
+        } else {
+            let failure = match build_auth_failure(
+                ["publickey", "password"]) {
+                .Ok(v) => v,
+                .Err(e) => return fail_msg(e),
+            }
+            if !conn_send_encrypted(mut conn, mut session, failure)? {
+                return fail_msg("send auth failure failed")
+            }
+            if !guard.observe_failure() {
+                return fail_msg("too many auth attempts")
+            }
+        }
+    }
+    // One session channel, one exec.
+    let limiter = channel_limiter()
+    let client_channel: u64 = 0
+    loop {
+        let payload = next_payload(mut conn, mut session)?
+        if payload.is_empty() { return 0 }
+        let msg = payload[0].to_u64()
+        if msg == MSG_CHANNEL_OPEN {
+            let open = match parse_channel_open(payload) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    let failure = match build_channel_open_failure(
+                        0, 3, "only session channels") {
+                        .Ok(v) => v,
+                        .Err(e) => return fail_msg(e),
+                    }
+                    conn_send_encrypted(mut conn, mut session, failure)?
+                    continue
+                }
+            }
+            client_channel = open.sender_channel
+            match limiter.acquire() {
+                .Ok(_) => {},
+                .Err(_) => {
+                    let failure = match build_channel_open_failure(
+                        open.sender_channel, 4, "too many channels") {
+                        .Ok(v) => v,
+                        .Err(e) => return fail_msg(e),
+                    }
+                    conn_send_encrypted(mut conn, mut session, failure)?
+                    continue
+                }
+            }
+            let confirm = match build_channel_open_confirmation(
+                open.sender_channel, 0, 1048576, 32768) {
+                .Ok(v) => v,
+                .Err(e) => return fail_msg(e),
+            }
+            if !conn_send_encrypted(mut conn, mut session, confirm)? {
+                return fail_msg("send channel confirm failed")
+            }
+            continue
+        }
+        if msg == MSG_CHANNEL_REQUEST {
+            let req = match parse_channel_request(payload) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    // env / pty-req / subsystem etc: refuse only
+                    // when the sender wants a reply (an unsolicited
+                    // CHANNEL_FAILURE would be matched by the client
+                    // against its next request, e.g. exec).
+                    let r = reader_new(payload)
+                    match r.u8() { .Ok(_) => {}, .Err(_) => continue }
+                    match r.u32() { .Ok(_) => {}, .Err(_) => continue }
+                    match r.string_text() {
+                        .Ok(_) => {}, .Err(_) => continue,
+                    }
+                    let want_reply = match r.boolean() {
+                        .Ok(v) => v, .Err(_) => continue,
+                    }
+                    if want_reply {
+                        let failure = match build_channel_failure(client_channel) {
+                            .Ok(v) => v,
+                            .Err(_) => Vec.new<u8>(),
+                        }
+                        conn_send_encrypted(mut conn, mut session, failure)?
+                    }
+                    continue
+                }
+            }
+            if req.request_type == "exec" {
+                if req.want_reply {
+                    let success = match build_channel_success(
+                        client_channel) {
+                        .Ok(v) => v,
+                        .Err(e) => return fail_msg(e),
+                    }
+                    if !conn_send_encrypted(mut conn, mut session, success)? {
+                        return fail_msg("send channel success failed")
+                    }
+                }
+                let out_line = "bloodstack-ssh exec: ${req.command}\n"
+                let data = match build_channel_data(
+                    client_channel, bytes_of(out_line)) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_msg(e),
+                }
+                if !conn_send_encrypted(mut conn, mut session, data)? {
+                    return fail_msg("send channel data failed")
+                }
+                let exit_req = match build_channel_exit_status(
+                    client_channel, 0) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_msg(e),
+                }
+                if !conn_send_encrypted(mut conn, mut session, exit_req)? {
+                    return fail_msg("send exit status failed")
+                }
+                let eof = match build_channel_eof(client_channel) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_msg(e),
+                }
+                if !conn_send_encrypted(mut conn, mut session, eof)? {
+                    return fail_msg("send eof failed")
+                }
+                let close = match build_channel_close(client_channel) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_msg(e),
+                }
+                if !conn_send_encrypted(mut conn, mut session, close)? {
+                    return fail_msg("send close failed")
+                }
+                continue
+            }
+            if req.want_reply {
+                let failure = match build_channel_failure(
+                    client_channel) {
+                    .Ok(v) => v,
+                    .Err(e) => return fail_msg(e),
+                }
+                conn_send_encrypted(mut conn, mut session, failure)?
+            }
+            continue
+        }
+        if msg == MSG_CHANNEL_CLOSE {
+            let recipient = match parse_recipient_msg(payload, MSG_CHANNEL_CLOSE) {
+                .Ok(v) => v,
+                .Err(_) => 0,
+            }
+            let close = match build_channel_close(recipient) {
+                .Ok(v) => v,
+                .Err(_) => Vec.new<u8>(),
+            }
+            conn_send_encrypted(mut conn, mut session, close)?
+            return 0
+        }
+        if msg == MSG_CHANNEL_EOF || msg == MSG_CHANNEL_DATA
+            || msg == MSG_CHANNEL_EXTENDED_DATA
+            || msg == MSG_CHANNEL_WINDOW_ADJUST {
+            continue
+        }
+        return fail_msg("unexpected message ${msg} after auth")
+    }
+}
+
+fn run_demo() -> u8
+    needs { std.sys.Stdio, std.sys.Random }
+    fails { std.os.Errno, std.sys.IoError }
+{
+    let cookie = match hex_decode("000102030405060708090a0b0c0d0e0f") {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
     let client = default_kexinit(cookie)
-    let payload = match build_kexinit(client) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
-    let pad_len = padding_len_for(payload.len(), 8)
-    // Padding must be random bytes in a live connection
-    // (RFC 4253 section 6); deterministic padding is for tests.
-    let padding = std.sys.Random.bytes(pad_len)?
-    let packet = match encode_packet(payload, padding) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    let payload = match build_kexinit(client) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    let padding = std.sys.Random.bytes(padding_len_for(payload.len(), 8))?
+    let packet = match encode_packet(payload, padding) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
     let decoded = try_decode_packet(packet)
-    let parsed = match parse_kexinit(decoded.payload) { .Ok(v) => v, .Err(_) => default_kexinit(cookie.clone()) }
-    std.sys.Stdio.write_out("packet ${packet.len()} bytes, payload ${decoded.payload.len()} bytes, kex offers ${parsed.kex_algorithms.len()}\n")?
+    std.sys.Stdio.write_out(
+        "packet ${packet.len()} bytes, payload ${decoded.payload.len()} bytes\n")?
+    std.sys.Stdio.write_out(
+        "run with: client <ip> <port> <user> <keyfile> <known_hosts> <command>\n")?
+    std.sys.Stdio.write_out(
+        "       or: server <port> <host_keyfile> <authorized_keys> <user>\n")?
+    0
+}
 
-    let server = KexInit {
-        cookie: cookie.clone(),
-        kex_algorithms: [
-            "sntrup761x25519-sha512".clone(),
-            "curve25519-sha256".clone(),
-            "kex-strict-s-v00@openssh.com".clone(),
-        ],
-        host_key_algorithms: ["rsa-sha2-512".clone(), "ssh-ed25519".clone()],
-        encryption_c2s: ["aes256-gcm@openssh.com".clone(), "chacha20-poly1305@openssh.com".clone()],
-        encryption_s2c: ["chacha20-poly1305@openssh.com".clone()],
-        mac_c2s: ["hmac-sha2-256".clone()],
-        mac_s2c: ["hmac-sha2-256".clone()],
-        compression_c2s: ["none".clone()],
-        compression_s2c: ["none".clone()],
-        languages_c2s: Vec.new<str>(),
-        languages_s2c: Vec.new<str>(),
-        first_kex_packet_follows: false,
-    }
-    let negotiated = match negotiate(client, server) { .Ok(v) => v, .Err(_) => Negotiated {
-        kex: "".clone(), host_key: "".clone(),
-        encryption_c2s: "".clone(), encryption_s2c: "".clone(),
-        mac_c2s: "".clone(), mac_s2c: "".clone(),
-        compression_c2s: "".clone(), compression_s2c: "".clone(),
-        language_c2s: "".clone(), language_s2c: "".clone(),
-    } }
-    std.sys.Stdio.write_out("negotiated ${negotiated.kex} + ${negotiated.host_key} + ${negotiated.encryption_c2s}\n")?
-
-    let host_line = "example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILDWZupKu68SRVARsBzOmYOtmyR/gyDImy54rvZXAUYt"
-    let entries = match parse_known_hosts(host_line) { .Ok(v) => v, .Err(_) => Vec.new<KnownHost>() }
-    let blob = entries[0].key_blob
-    let verdict = match verify_host_key(entries, "example.com", 22, blob) { .Ok(v) => v, .Err(_) => HostKeyVerdict.Unknown }
-    let verdict_text = match verdict {
-        .Match => "Match",
-        .Mismatch => "Mismatch",
-        .Unknown => "Unknown",
-        .Revoked => "Revoked",
-        .CertAuthority => "CertAuthority",
-    }
-    std.sys.Stdio.write_out("host key ${fingerprint_sha256(blob)} verdict ${verdict_text}\n")?
+pub fn main() -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random,
+        std.sys.Env, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError }
+{
+    let mode = arg_or(0, "")
+    if mode == "client" { return run_client()? }
+    if mode == "server" { return run_server()? }
+    run_demo()?
 }

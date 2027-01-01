@@ -1,7 +1,7 @@
-/// SSH protocol building blocks in pure Blood: version exchange, packet framing, key-exchange message codecs and negotiation, host-key parsing and SHA256 fingerprints, and known_hosts / authorized_keys parsing with host-key verification.
+/// SSH in pure Blood: version exchange, packet framing, curve25519-sha256 key exchange, chacha20-poly1305 transport, host-key verification, password and Ed25519 publickey auth, and session channels with exec.
 Package {
     name: "bloodstack_ssh"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: []
     deps: []
 }

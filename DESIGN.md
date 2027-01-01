@@ -5,7 +5,8 @@ support in pure Blood Lang, and the staging plan this package follows.
 This document records what the protocol demands at each layer, what the
 Blood standard library already provides, what would have to be written
 from scratch, and where the honest limits are. It is the map; the code
-in this package is stage 1 of the route below.
+in this package is stages 1–3 of the route below (stage 4 breadth
+remains open).
 
 ## What SSH actually is
 
@@ -217,30 +218,53 @@ are the verified building blocks the transport will stand on, each
 pinned by tests against RFC examples and real OpenSSH-generated
 fixtures.
 
-**Stage 2 — transport.** X25519 and ChaCha20-Poly1305 in pure Blood
-with RFC 7748 / 8439 vectors, exchange-hash and KDF, NEWKEYS,
-strict-kex discipline, encrypted packet loop over `std.sys.Net`,
-rekeying. Exit criterion: complete a key exchange against a real
-OpenSSH server and verify its Ed25519 host key against a
-`known_hosts` file, then exchange encrypted `SSH_MSG_IGNORE` /
-service-request traffic.
+**Stage 2 — transport. Done.** curve25519-sha256 over
+`std.crypto.x25519_shared` (low-order points refused by the std
+primitive and re-checked), exchange hash and RFC 4253 §7.2 KDF,
+`chacha20-poly1305@openssh.com` packet cipher over
+`std.crypto.chacha20_xor_into` / `poly1305_mac` (header key is the
+second half of the 64-byte derived key, nonce is the sequence
+number as a 64-bit big-endian integer, and — the trap that cost a
+debugging round against real `sshd` — `packet_length` itself is a
+multiple of 8, the length field not counted), NEWKEYS with
+strict-kex sequence reset, rekey packet/byte caps with
+session-id-preserving re-exchange, and host-key verification
+fail-closed on unknown/mismatch/revoked. Exit criterion met
+against OpenSSH 10.0 `sshd`: key exchange, host key verified
+against a pinned `known_hosts` entry, encrypted service-request
+traffic.
 
-**Stage 3 — authentication and channels.** Publickey auth with an
-Ed25519 key (unencrypted OpenSSH private-key container parsing),
-session channel open, exec/shell, window management, exit-status.
-Exit criterion: run a remote command and stream its output.
+**Stage 3 — authentication and channels. Done.** Publickey auth
+with an Ed25519 key (unencrypted OpenSSH private-key container
+parsing; encrypted containers fail closed), password auth,
+server-side verification against `authorized_keys` with an
+attempt cap, session channel open/confirm/failure, exec/shell,
+window management with caps in both directions, data/stderr,
+exit-status, EOF/close, channel count cap. Exit criterion met in
+both directions: this client runs `echo` on a real `sshd` and
+streams its output and exit status; the OpenSSH `ssh` client
+authenticates to this server and runs an exec request. Password
+auth is exercised client↔server in-package; wrong-password and
+wrong-host-key refusal are covered in `ci-smoke.sh`.
 
-**Stage 4 — breadth.** Password/keyboard-interactive auth, SFTP
-subsystem, direct-tcpip forwarding, RSA/ECDSA host keys, SHA-512,
-certificates, encrypted private keys, agent protocol. Ordered by
-demand, each behind the same fail-closed parsing discipline.
+**Stage 4 — breadth (open).** Keyboard-interactive auth, SFTP
+subsystem, direct-tcpip/agent/X11 forwarding, RSA/ECDSA signing
+(verification already works, including host certificates),
+encrypted private keys (`bcrypt_pbkdf`), security-key signing and
+host keys, user-certificate policy, PQ hybrid key exchange, AES
+ciphers, compression. Ordered by demand, each behind the same
+fail-closed parsing discipline; until then each is refused at
+negotiation or parse time.
 
 ## Security posture
 
-- Unaudited. Stage 1 handles no secrets; later stages will, and the
-  constant-time caveats above apply in full.
-- Nothing in this package opens a socket or reads a file; callers own
-  I/O and supply exact wire bytes.
+- Unaudited. Stages 2–3 handle secrets (ephemeral and session
+  keys, Ed25519 seeds, passwords) as plain byte vectors without
+  zeroization of caller copies; the constant-time caveats above
+  apply in full. MAC and password comparison use `std.crypto.ct_eq`.
+- Nothing in the library opens a socket or reads a file; callers own
+  I/O and supply exact wire bytes. The example program owns TCP,
+  files and randomness, with stall timeouts and buffer caps.
 - Verification verdicts are explicit values (`Match`, `Mismatch`,
   `Unknown`, `Revoked`, `CertAuthority`), never booleans that could
   collapse "unknown host" and "key changed" into one answer.

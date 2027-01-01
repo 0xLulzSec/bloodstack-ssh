@@ -1,9 +1,9 @@
 /// Runnable example for bloodstack_ssh; not part of the library.
 Package {
     name: "bloodstack_ssh_example"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "bloodstack_ssh.main"
-    caps: [.Stdio, .Random]
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     deps: [
         Dep { name: "bloodstack_ssh", source: .Path { path: ".." }, caps: [] }
     ]

@@ -1,13 +1,13 @@
 # Security Policy
 
-`bloodstack-ssh` (`bloodstack_ssh`) — SSH protocol building blocks in pure Blood: version exchange, packet framing, key-exchange message codecs and negotiation, host-key parsing and SHA256 fingerprints, and known_hosts / authorized_keys parsing with host-key verification.
+`bloodstack-ssh` (`bloodstack_ssh`) — SSH in pure Blood: version exchange, packet framing, curve25519-sha256 key exchange, chacha20-poly1305 transport, host-key parsing and verification, password and Ed25519 publickey authentication, and session channels.
 
 This package follows the
 [Bloodstack umbrella security policy](https://github.com/0xLulzSec/bloodstack/blob/main/SECURITY.md).
 Where this file is stricter, this file wins for this package.
 
 Blood is early pre-alpha, and this package inherits that reality.
-This package implements SSH protocol building blocks (including SHA256 host-key fingerprints) in pure Blood. It is unaudited and not certified; do not treat it as an audited SSH implementation.
+This package implements an SSH client/server profile (curve25519-sha256 + chacha20-poly1305@openssh.com) in pure Blood. It is unaudited and not certified; do not treat it as an audited SSH implementation. Secret material is handled as plain byte vectors without zeroization of caller copies.
 Do not treat a green test or lint result from this package as a
 security audit of your own code.
 
