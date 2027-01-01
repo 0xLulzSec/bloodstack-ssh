@@ -26,6 +26,51 @@ fn rsa_blob() -> Vec<u8> { ok_bytes(b64_decode(RSA_B64)) }
 fn cert_blob() -> Vec<u8> { ok_bytes(b64_decode(CERT_B64)) }
 fn ca_blob() -> Vec<u8> { ok_bytes(b64_decode(CA_B64)) }
 
+
+// RSA / ECDSA CA fixtures: host key is an Ed25519 key certified
+// as a host certificate (serial 42, principals host.example.com
+// and *.example.org, valid 2020-01-01..2030-01-01) by RSA-2048
+// and ECDSA P-256/P-384/P-521 CAs, generated with ssh-keygen -s
+// (the rsa-sha2-256 variant with -t rsa-sha2-256, serial 43,
+// principal host.example.com only).
+const RSA_CA_B64: str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQCrrdlivyUnOc/QQyfbgvjjYlzeig+Dr54bi64TDDz1YKFO1sBftK0YjQnuz7DxdRmEffD2V6W7bRelJaSATarPkC4dGpHoRn9O5YO1+uti3enu+qexvEv4vfAEvUqVEgkgR1gXIiJGyX8IxYGJtxp3vynf8UW2gePpHqSwAK7sbRdZDQrZg7yyGrBCLOsJBMWGJ5L1v/bWiolvh4n0Pc5UYCqimI8BdLiRVNiUf1siY7rUxeENUHMc/NanJHuzxUFRe1yqK7Sc6OjE6Tx91oLGsRDRspx1eO+Hf6kPq1lxDb8Bnrnez4ppDccCtnzVI7Ye5SqYYjEJfCAAK5d77jxd"
+const RSA_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIOQ9oQdpGjQNp6UN0rEr4dwR/ETQ7oBC2fVKYKT0dWDEAAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAACoAAAACAAAACGhvc3RrZXkxAAAAJQAAABBob3N0LmV4YW1wbGUuY29tAAAADSouZXhhbXBsZS5vcmcAAAAAXgvhAAAAAABw29iAAAAAAAAAAAAAAAAAAAABFwAAAAdzc2gtcnNhAAAAAwEAAQAAAQEAq63ZYr8lJznP0EMn24L442Jc3ooPg6+eG4uuEww89WChTtbAX7StGI0J7s+w8XUZhH3w9lelu20XpSWkgE2qz5AuHRqR6EZ/TuWDtfrrYt3p7vqnsbxL+L3wBL1KlRIJIEdYFyIiRsl/CMWBibcad78p3/FFtoHj6R6ksACu7G0XWQ0K2YO8shqwQizrCQTFhieS9b/21oqJb4eJ9D3OVGAqopiPAXS4kVTYlH9bImO61MXhDVBzHPzWpyR7s8VBUXtcqiu0nOjoxOk8fdaCxrEQ0bKcdXjvh3+pD6tZcQ2/AZ653s+KaQ3HArZ81SO2HuUqmGIxCXwgACuXe+48XQAAARQAAAAMcnNhLXNoYTItNTEyAAABAF8rQAUo2eRiiqdYXhuPHVlryEXWaooVcCN3OTuSZbS7Ptx7Tvu4wfjNRh9OeDVsU4GIAWySZjSCR+vLaWoCa1e5QdpncK0Yf4N89hPWPRAgDvwtcTYz/avL8gzOdpQOgQn6EY6VoEJ7Z27z943a7qrImqsRXNZXL2jU1x2fwNewCxjXIQvNEp24mpJW/0Ea5eQegyy6AYjoUoYCaayndmqd5iOrUaIMIt4Awn7Ud4xoKDjzr4QlNBAAxht7Xsod2TVVQ6XVh3NuMY5B4MmRL4DpYZEih6P4fSLT7kX8VNFYkmIzPuNkauFrPtoJ2Um8q46pKmn8sWgS7ode/4VbZU8="
+const RSA256_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIADBo2yxuXpnUo/3PWXRvn4/ea7RMpiGidWgMiQ2KW/+AAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAACsAAAACAAAACGhvc3RrZXkxAAAAFAAAABBob3N0LmV4YW1wbGUuY29tAAAAAF4L4QAAAAAAcNvYgAAAAAAAAAAAAAAAAAAAARcAAAAHc3NoLXJzYQAAAAMBAAEAAAEBAKut2WK/JSc5z9BDJ9uC+ONiXN6KD4OvnhuLrhMMPPVgoU7WwF+0rRiNCe7PsPF1GYR98PZXpbttF6UlpIBNqs+QLh0akehGf07lg7X662Ld6e76p7G8S/i98AS9SpUSCSBHWBciIkbJfwjFgYm3Gne/Kd/xRbaB4+kepLAAruxtF1kNCtmDvLIasEIs6wkExYYnkvW/9taKiW+HifQ9zlRgKqKYjwF0uJFU2JR/WyJjutTF4Q1Qcxz81qcke7PFQVF7XKortJzo6MTpPH3WgsaxENGynHV474d/qQ+rWXENvwGeud7PimkNxwK2fNUjth7lKphiMQl8IAArl3vuPF0AAAEUAAAADHJzYS1zaGEyLTI1NgAAAQCB8Ca7pHEo3P7mDIIrJArhyfDqzifYZKnqdwpZERfOKPbEePAKRl6SR++ggIGPM6i7ZADk8YYApOYJ9zuGhjChKH/4QKVGwvDD45PKCnWnbZrEaVTI4HLyCmvkWOfzWlGDinECPAEC3uHB8ayNhPn+Oac0igJA28dhbKCZnSs2J+foKHjOAgJ4cMepBFNuNCuMXk3cbJ6s2t0gQb/RdGgjee36IYZ54wtpz6x1/wdxNyEFAs1goORjBtCdjkR+nVfmMYXnyNyZpdtHq+IoB88NC8dq90nkdC/V4bij2mm++37rXFOy89DyMyYb+yj0DS5Utr22rqCt7JHZqzCyy8e/"
+const EC256_CA_B64: str = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFcv/KGyWEKXpjuxQdeAn0wLbhw9EpPjL2BCjuVePgUIJGlMkWQEc+48DJxP4k0iWMoe49VeJJvizd3US+cqXoE="
+const EC256_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIOb4wzX4I4jiaPiwYzcF2h5FmPuS8iRwbxu59EyBmvZPAAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAACoAAAACAAAACGhvc3RrZXkxAAAAJQAAABBob3N0LmV4YW1wbGUuY29tAAAADSouZXhhbXBsZS5vcmcAAAAAXgvhAAAAAABw29iAAAAAAAAAAAAAAAAAAAAAaAAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQRXL/yhslhCl6Y7sUHXgJ9MC24cPRKT4y9gQo7lXj4FCCRpTJFkBHPuPAycT+JNIljKHuPVXiSb4s3d1EvnKl6BAAAAZAAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAASQAAACB9n1FYYKBMZR9K7j8nElmBMMlLpI7ebjNvZeTKVwWV+AAAACEAvqcOcJ3c9G9PHl8MhGjdCMr4n23xMeMypxVEW3J2NI0="
+const EC384_CA_B64: str = "AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBPzCSb6dIvUlIDvGUDiScuTVV0AS1RBfqbN/8iPihbWZVt3yn+u66sXvTpvfiQ4Fd7gelXc5ZfcixqqSPMWb0iGrdQHfMy1xkM59fcux7epbBIRRQ14V+jCXQwWW1ZyZPQ=="
+const EC384_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIIPo4xqh2hOeZmCb6BalF0Ja0K/4PFpfnXtx4ZBlfyG/AAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAACoAAAACAAAACGhvc3RrZXkxAAAAJQAAABBob3N0LmV4YW1wbGUuY29tAAAADSouZXhhbXBsZS5vcmcAAAAAXgvhAAAAAABw29iAAAAAAAAAAAAAAAAAAAAAiAAAABNlY2RzYS1zaGEyLW5pc3RwMzg0AAAACG5pc3RwMzg0AAAAYQT8wkm+nSL1JSA7xlA4knLk1VdAEtUQX6mzf/Ij4oW1mVbd8p/ruurF706b34kOBXe4HpV3OWX3IsaqkjzFm9Ihq3UB3zMtcZDOfX3Lse3qWwSEUUNeFfowl0MFltWcmT0AAACFAAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAABqAAAAMQC+RERYVFjqZy2lqxhEXdir4kGz+A22ROBxkLD5ogjZXy0h5cn6lRYgBU9ih9XigdIAAAAxAMvJVP+tCtDateGY115KvMNoFcpceAzFoOALKwXNsNlwYhz+aa5vI0CDuQoCKFy9wQ=="
+const EC521_CA_B64: str = "AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBABtHHmJbUN/mivlfEk9iTUC9bg3rAGzxJtpUck9ML0DxvVORUae3WRoX2EV73WhT84PigRcZeZnkceuKq728w4UigH4T07349VWzmTabWSc7lxtmU5CJkCsfSfXivAD8qPI1hyYmXxFo+mmlYhVrxB1HHzHNXmpcJcF2eQg7QERy0vqqQ=="
+const EC521_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIP+PoTMUpvojkHa2nHn/3r5u6Z6t4Rh/xqYYUqMduoXKAAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAACoAAAACAAAACGhvc3RrZXkxAAAAJQAAABBob3N0LmV4YW1wbGUuY29tAAAADSouZXhhbXBsZS5vcmcAAAAAXgvhAAAAAABw29iAAAAAAAAAAAAAAAAAAAAArAAAABNlY2RzYS1zaGEyLW5pc3RwNTIxAAAACG5pc3RwNTIxAAAAhQQAbRx5iW1Df5or5XxJPYk1AvW4N6wBs8SbaVHJPTC9A8b1TkVGnt1kaF9hFe91oU/OD4oEXGXmZ5HHriqu9vMOFIoB+E9O9+PVVs5k2m1knO5cbZlOQiZArH0n14rwA/KjyNYcmJl8RaPpppWIVa8QdRx8xzV5qXCXBdnkIO0BEctL6qkAAACnAAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAACMAAAAQgG0o4194HYicZ3gK4ym504pz1qBZhAcyx3y3QQ9NSszdmTjWtyA0LbsvrIidd/yg4eFPeVmN1OQbYVGvc/JFaWsUwAAAEIBNEBvXRTq30NkmeBohz5OighBRT3PDNfzaxhHDtnKUdm7bdcrlajpWLTX59kEzBo4iNLVNSZ1pmJOdMIG6wh1MHM="
+
+
+const RSA4096_CA_B64: str = "AAAAB3NzaC1yc2EAAAADAQABAAACAQC5BJBXKERtqIs2+0pAsVAIqGuB8CnnrlEo8g84Jb0HAIGb3mDfq4RMDx6kroXuCESfHObq4W/FtV5CRtVSFl+YMWEwTrw9qilzek6LQyLMjz/BakvOTaJnmjKiYy52QQ7CaZKy1eLefRoCv5uezK6M2CQeS9BnnQACRyw7XiPMYz3TtBcRImrlsiLL6s+90xyahyYklyH4zlpv22RiwIZ/xXMzds4NUsbd4nHRcB5aT4Bbn3eedccNe2zVRVS+7gx7hpetFIysFbnzLvg1KRt2FkCffYvVMWY/JK975Ns88YYYe+yji1cm6KLXtStxplWt+/oW3r1HU1VvQyu9tkb8Kcj1KAevQI8Vzgb4y/JwaRblx+0LDFsnY55qsTUEuS+wRMznq1wEkTu3DzRhNpo62Xp1aVqQkxgOJ0HRAAZNSIcIF1qECZhfQ4dReVjc+sHaHffkBu2AvYmzR4txqViurhkhcKGd4xCYjVdc3N/o77WCqCvKUy1usGkXr0QSVpD42vt9b6Mkvfo2xnNRlLNIBvSSD40F/+UFosAcdiu4sY16ymFaMwdpBve54vnCE4ti8KCOO3KLjkhmwy9NCdb38BemSBEZi0eHMk+8wKq6ngDGCfVa8Y8ZyrUDvwLoiZzoB8SUw8CKxLXddw8zhCFdybCpmSjBvXnVc9/wcnJc0Q=="
+const RSA4096_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIBAZO4Lb9x1G1rCN3MHTT2AxpIVWhhXZki2Qinlajm/MAAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAAC0AAAACAAAACGhvc3RrZXkxAAAAFAAAABBob3N0LmV4YW1wbGUuY29tAAAAAF4L4QAAAAAAcNvYgAAAAAAAAAAAAAAAAAAAAhcAAAAHc3NoLXJzYQAAAAMBAAEAAAIBALkEkFcoRG2oizb7SkCxUAioa4HwKeeuUSjyDzglvQcAgZveYN+rhEwPHqSuhe4IRJ8c5urhb8W1XkJG1VIWX5gxYTBOvD2qKXN6TotDIsyPP8FqS85NomeaMqJjLnZBDsJpkrLV4t59GgK/m57MrozYJB5L0GedAAJHLDteI8xjPdO0FxEiauWyIsvqz73THJqHJiSXIfjOWm/bZGLAhn/FczN2zg1Sxt3icdFwHlpPgFufd551xw17bNVFVL7uDHuGl60UjKwVufMu+DUpG3YWQJ99i9UxZj8kr3vk2zzxhhh77KOLVyboote1K3GmVa37+hbevUdTVW9DK722RvwpyPUoB69AjxXOBvjL8nBpFuXH7QsMWydjnmqxNQS5L7BEzOerXASRO7cPNGE2mjrZenVpWpCTGA4nQdEABk1IhwgXWoQJmF9Dh1F5WNz6wdod9+QG7YC9ibNHi3GpWK6uGSFwoZ3jEJiNV1zc3+jvtYKoK8pTLW6waRevRBJWkPja+31voyS9+jbGc1GUs0gG9JIPjQX/5QWiwBx2K7ixjXrKYVozB2kG97ni+cITi2LwoI47couOSGbDL00J1vfwF6ZIERmLR4cyT7zAqrqeAMYJ9VrxjxnKtQO/AuiJnOgHxJTDwIrEtd13DzOEIV3JsKmZKMG9edVz3/ByclzRAAACFAAAAAxyc2Etc2hhMi01MTIAAAIAb3v+2Wj5hWRAWhwG9yqN0J3eXP6FaCSxwgFhidpbnuW/PagIbLUkznQl2Py7XPvn1sC/9Oi6z6mIcrC1XyOJGznTAC/9qIZbuTE096evG1hqJZMIi9w76pUL69NHD1+9nu+avnpVxfCSN4dQHuOtOnklkxaG3HT+uzKhVYT4qJHoMLGGlQeJFQY09etSsOgYXeH9K42znd4Mq8FEe/eS50hol6b2l4ByMZ8Inl27G4Gvi+AIo8DGF/HzXYyAmS/2tNMOsLtWA3SRYjSXlhvB7imAr86JIFSCpHpr55wbjx4iYhBflOcW5Bw7zYFAZzta4AlcFBMs9XOQw+BYinfUWNlo4x601YPC0Nkl4sC9mtQHNREPYynKRuT43hMjrnmsOhRMDcufaWwrYWQ65IcFQLNMEuv2c9EDRSbFoQsEB1Qpi5dt90rOLBz6qaBcw0HHLACMNNAOn+EHW/19oGUwD1RTbCltvJpzr2uCQXPylph85oGw+iFuOOygMh4nboF4QADx4TmuLxX8acci7BvR/trfOEyhHMRDPmzEwUVrnfvwTmEJ3D9r3Dq9yFTA5wQfWFBAw06ykBZHmUWqXvQTvAMaFaTwIin0bUDRIwWduAGm/SNC3Xj8ty7vnxcCciX8NAq2UQxWH6GTeqM+VLXbM7qZjUdwfadkeRAb09s/vyA="
+const RSA_USER_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIKGPHzJvBLa4IdVZ4m960QWzD2cRpUYcamjrjJmR7mOAAAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAACwAAAABAAAABXVzZXIxAAAACQAAAAVhbGljZQAAAABeC+EAAAAAAHDb2IAAAAAAAAAAggAAABVwZXJtaXQtWDExLWZvcndhcmRpbmcAAAAAAAAAF3Blcm1pdC1hZ2VudC1mb3J3YXJkaW5nAAAAAAAAABZwZXJtaXQtcG9ydC1mb3J3YXJkaW5nAAAAAAAAAApwZXJtaXQtcHR5AAAAAAAAAA5wZXJtaXQtdXNlci1yYwAAAAAAAAAAAAABFwAAAAdzc2gtcnNhAAAAAwEAAQAAAQEAq63ZYr8lJznP0EMn24L442Jc3ooPg6+eG4uuEww89WChTtbAX7StGI0J7s+w8XUZhH3w9lelu20XpSWkgE2qz5AuHRqR6EZ/TuWDtfrrYt3p7vqnsbxL+L3wBL1KlRIJIEdYFyIiRsl/CMWBibcad78p3/FFtoHj6R6ksACu7G0XWQ0K2YO8shqwQizrCQTFhieS9b/21oqJb4eJ9D3OVGAqopiPAXS4kVTYlH9bImO61MXhDVBzHPzWpyR7s8VBUXtcqiu0nOjoxOk8fdaCxrEQ0bKcdXjvh3+pD6tZcQ2/AZ653s+KaQ3HArZ81SO2HuUqmGIxCXwgACuXe+48XQAAARQAAAAMcnNhLXNoYTItNTEyAAABAAihRIsKIIWcLYC3MNi7EmuJ9lcnzIgGX3UBwVK5XC1mPToB7o7jXZ1m0V8Xl1oQmVP56LaqL0gXcuWHrf5g7Z8Cx4oMVR7EDv//3qZy7cW3uPushPtCzUJ8s6GazrU5BrSxOS4wXKH93rsc4l/1LihytCsUX8oYOvubb/sGf0COKjkEs2xMuPJcfciXyihMU+BgGiahPDMLCDPl2Aq+U7pDWToJfO7NMIdtUbuNLj8lF5nwKfEFDhcY0QE/nzVQ/ecm0r79mhTfA6FW1I6lrx7P9Ju0SKS9gQvl0OdFQwt0LxAQKx9bbCYRdKMu3WQn6kqL53pLrrQ0vbaIEFRam8c="
+
+const RSA_USER_CRIT_CERT_B64: str = "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIMjrHlz7vz9P0ek7yqoPtslRpkW9w/vs9ieMLRRzimi8AAAAINJbFPserMoy+rjuwklihS7tjNiEkaOswVZjFdPSAMKTAAAAAAAAAC4AAAABAAAABXVzZXIyAAAACQAAAAVhbGljZQAAAABeC+EAAAAAAHDb2IAAAAAiAAAADWZvcmNlLWNvbW1hbmQAAAANAAAACS9iaW4vdHJ1ZQAAAIIAAAAVcGVybWl0LVgxMS1mb3J3YXJkaW5nAAAAAAAAABdwZXJtaXQtYWdlbnQtZm9yd2FyZGluZwAAAAAAAAAWcGVybWl0LXBvcnQtZm9yd2FyZGluZwAAAAAAAAAKcGVybWl0LXB0eQAAAAAAAAAOcGVybWl0LXVzZXItcmMAAAAAAAAAAAAAARcAAAAHc3NoLXJzYQAAAAMBAAEAAAEBAKut2WK/JSc5z9BDJ9uC+ONiXN6KD4OvnhuLrhMMPPVgoU7WwF+0rRiNCe7PsPF1GYR98PZXpbttF6UlpIBNqs+QLh0akehGf07lg7X662Ld6e76p7G8S/i98AS9SpUSCSBHWBciIkbJfwjFgYm3Gne/Kd/xRbaB4+kepLAAruxtF1kNCtmDvLIasEIs6wkExYYnkvW/9taKiW+HifQ9zlRgKqKYjwF0uJFU2JR/WyJjutTF4Q1Qcxz81qcke7PFQVF7XKortJzo6MTpPH3WgsaxENGynHV474d/qQ+rWXENvwGeud7PimkNxwK2fNUjth7lKphiMQl8IAArl3vuPF0AAAEUAAAADHJzYS1zaGEyLTUxMgAAAQBYrGdK9eZDpQw0AJP7/GsnooKeJonV43vtK9AIukPxqoCwqBqrgoYTdKmKurdXHsZhbbjieUPxfyYmoyMyt1QQ0XVWz9iMn5KG0en0BWQXtUvRJV4zVdfqakCRIWxGpnlh0g1lNm63ubM9jz8z9LExiPBh2iSB2/8q2xaz4LqdwzDYpzHeI2yFD5OLvh9/ijXeVXwHbnrjfJ7locteQJqBZ66fzhwuAxt9P3ALQfgGpyMio49I78ukWpCd6I7C6jk6VUQhV75ZgH8FBNIthkOj1RmLfA+mZNzVmaCRFQaaiWwxL8ddmncRU/hXicxRx3NiqcOPymhQ43vOwarQjcIA"
+
+fn cert_of(b64: str) -> Certificate {
+    match parse_certificate(ok_bytes(b64_decode(b64))) {
+        .Ok(v) => v,
+        .Err(_) => Certificate {
+            algorithm: "".clone(), blob: Vec.new<u8>(),
+            key: empty_host_key("".clone(), Vec.new<u8>()),
+            serial: 0, cert_type: 0, key_id: "".clone(),
+            principals: Vec.new<str>(), valid_after: 0, valid_before: 0,
+            critical_options: Vec.new<str>(), extensions: Vec.new<str>(),
+            signature_key_blob: Vec.new<u8>(), signature_blob: Vec.new<u8>(),
+            signed_bytes: Vec.new<u8>(),
+        },
+    }
+}
+
+fn tampered_last(blob: Vec<u8>) -> Vec<u8> {
+    let out = blob.clone()
+    out[out.len() - 1] = out[out.len() - 1] ^ 1
+    out
+}
+
 fn verdict_of(entries: Vec<KnownHost>, host: str, port: u64, blob: Vec<u8>) -> HostKeyVerdict {
     match verify_host_key(entries, host, port, blob) {
         .Ok(v) => v,
@@ -699,6 +744,155 @@ test "SSH-01 certificate verdict requires full validation" {
     assert cert.principals.len() == 2 && cert.key_id == "hostkey1"
     assert verify_host_certificate(cert, ca_blob(), "host.example.com", 1700000000)
     assert !verify_host_certificate(cert, ed_blob(), "host.example.com", 1700000000)
+}
+
+
+test "RSA CA host certificates verify (rsa-sha2-512 and 256)" {
+    let ca = ok_bytes(b64_decode(RSA_CA_B64))
+    let cert = cert_of(RSA_CERT_B64)
+    assert cert.serial == 42 && cert.cert_type == 2
+    assert verify_host_certificate(cert, ca, "host.example.com", 1700000000)
+    assert verify_host_certificate(cert, ca, "x.example.org", 1700000000)
+    let cert256 = cert_of(RSA256_CERT_B64)
+    assert verify_host_certificate(cert256, ca, "host.example.com", 1700000000)
+    // Wrong principal, expired, and not-yet-valid fail closed.
+    assert !verify_host_certificate(cert, ca, "other.example.com", 1700000000)
+    assert !verify_host_certificate(cert, ca, "host.example.com", 2000000000)
+    assert !verify_host_certificate(cert, ca, "host.example.com", 1500000000)
+    // Tampered signature byte and wrong CA never verify.
+    let tampered = cert_of(b64_encode(tampered_last(
+        ok_bytes(b64_decode(RSA_CERT_B64)))))
+    assert !verify_host_certificate(tampered, ca, "host.example.com", 1700000000)
+    assert !verify_host_certificate(cert,
+        ok_bytes(b64_decode(EC256_CA_B64)), "host.example.com", 1700000000)
+    // Forged struct: extending the validity window in the struct
+    // without re-signing must not resurrect an expired cert.
+    let forged = cert.clone()
+    forged.valid_before = 4000000000
+    assert !verify_host_certificate(forged, ca, "host.example.com", 2000000000)
+    // known_hosts @cert-authority verdict under the RSA CA.
+    let entries = kh("@cert-authority *.example.com ssh-rsa ${RSA_CA_B64}\n")
+    assert verdict_at(entries, "host.example.com",
+        ok_bytes(b64_decode(RSA_CERT_B64)), 1700000000) is .CertAuthority
+    // RSA-4096 CA verifies too; a user certificate (type 1)
+    // signed by the same RSA CA is not a host certificate.
+    assert verify_host_certificate(cert_of(RSA4096_CERT_B64),
+        ok_bytes(b64_decode(RSA4096_CA_B64)), "host.example.com", 1700000000)
+    let user_cert = cert_of(RSA_USER_CERT_B64)
+    assert user_cert.cert_type == 1
+    assert user_cert.critical_options.is_empty()
+    assert user_cert.extensions.len() == 5
+    assert !verify_host_certificate(user_cert, ca, "alice", 1700000000)
+    // Critical options and extensions land in the right fields
+    // (PROTOCOL.certkeys order: critical, extensions, reserved).
+    let crit_cert = cert_of(RSA_USER_CRIT_CERT_B64)
+    assert crit_cert.critical_options.len() == 1
+    assert crit_cert.critical_options[0] == "force-command"
+    assert crit_cert.extensions.len() == 5
+    assert !(verdict_at(entries, "host.example.com",
+        tampered_last(ok_bytes(b64_decode(RSA_CERT_B64))), 1700000000)
+        is .CertAuthority)
+}
+
+test "ECDSA CA host certificates verify (p256 p384 p521)" {
+    let cases: Vec<Vec<str>> = [
+        [EC256_CERT_B64.clone(), EC256_CA_B64.clone()],
+        [EC384_CERT_B64.clone(), EC384_CA_B64.clone()],
+        [EC521_CERT_B64.clone(), EC521_CA_B64.clone()],
+    ]
+    for pair in cases {
+        let cert = cert_of(pair[0])
+        let ca = ok_bytes(b64_decode(pair[1]))
+        assert verify_host_certificate(cert, ca, "host.example.com", 1700000000)
+        assert verify_host_certificate(cert, ca, "x.example.org", 1700000000)
+        assert !verify_host_certificate(cert, ca, "other.example.com", 1700000000)
+        assert !verify_host_certificate(cert, ca, "host.example.com", 2000000000)
+        assert !verify_host_certificate(cert, ca, "host.example.com", 1500000000)
+        let tampered = cert_of(b64_encode(tampered_last(
+            ok_bytes(b64_decode(pair[0])))))
+        assert !verify_host_certificate(tampered, ca, "host.example.com", 1700000000)
+    }
+    // Cross-curve CA substitution fails closed.
+    assert !verify_host_certificate(cert_of(EC256_CERT_B64),
+        ok_bytes(b64_decode(EC384_CA_B64)), "host.example.com", 1700000000)
+    let entries = kh(
+        "@cert-authority *.example.com ecdsa-sha2-nistp256 ${EC256_CA_B64}\n")
+    assert verdict_at(entries, "host.example.com",
+        ok_bytes(b64_decode(EC256_CERT_B64)), 1700000000) is .CertAuthority
+}
+
+test "RSA and ECDSA signature verification rejects forgeries" {
+    // Direct signature checks over the certificate bodies.
+    let rsa_cert = cert_of(RSA_CERT_B64)
+    let rsa_ca = match parse_host_key(ok_bytes(b64_decode(RSA_CA_B64))) {
+        .Ok(v) => v,
+        .Err(_) => empty_host_key("".clone(), Vec.new<u8>()),
+    }
+    let rsa_sig = match parse_signature(rsa_cert.signature_blob) {
+        .Ok(v) => v,
+        .Err(_) => Signature {
+            algorithm: "".clone(), blob: Vec.new<u8>(),
+            signature: Vec.new<u8>(), flags: 0, counter: 0,
+        },
+    }
+    assert verify_rsa_signature(rsa_ca, rsa_sig, rsa_cert.signed_bytes)
+    assert !verify_rsa_signature(rsa_ca, rsa_sig,
+        tampered_last(rsa_cert.signed_bytes))
+    // Signature representative >= modulus and truncated signature.
+    let big_sig = rsa_sig.clone()
+    let ff = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 256 { break }
+        ff.push(255)
+        i = i + 1
+    }
+    big_sig.signature = ff
+    assert !verify_rsa_signature(rsa_ca, big_sig, rsa_cert.signed_bytes)
+    let short_sig = rsa_sig.clone()
+    short_sig.signature = rsa_sig.signature.slice(0, 255)
+    assert !verify_rsa_signature(rsa_ca, short_sig, rsa_cert.signed_bytes)
+    // Algorithm confusion: SHA-256 label on a SHA-512 signature.
+    let confused = rsa_sig.clone()
+    confused.algorithm = "rsa-sha2-256".clone()
+    assert !verify_rsa_signature(rsa_ca, confused, rsa_cert.signed_bytes)
+
+    let ec_cert = cert_of(EC256_CERT_B64)
+    let ec_ca = match parse_host_key(ok_bytes(b64_decode(EC256_CA_B64))) {
+        .Ok(v) => v,
+        .Err(_) => empty_host_key("".clone(), Vec.new<u8>()),
+    }
+    let ec_sig = match parse_signature(ec_cert.signature_blob) {
+        .Ok(v) => v,
+        .Err(_) => Signature {
+            algorithm: "".clone(), blob: Vec.new<u8>(),
+            signature: Vec.new<u8>(), flags: 0, counter: 0,
+        },
+    }
+    assert verify_ecdsa_signature(ec_ca, ec_sig, ec_cert.signed_bytes)
+    assert !verify_ecdsa_signature(ec_ca, ec_sig,
+        tampered_last(ec_cert.signed_bytes))
+    // Forged r = 0 component, bypassing parse_signature.
+    let zero_r = ec_sig.clone()
+    let inner = match put_mpint_raw(Vec.new<u8>(), Vec.new<u8>()) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    let inner2 = match put_mpint_raw(inner, [1]) {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    zero_r.signature = inner2
+    assert !verify_ecdsa_signature(ec_ca, zero_r, ec_cert.signed_bytes)
+    // Forged key components bypassing the parsers: even RSA
+    // exponent and an off-curve ECDSA point never verify.
+    let bad_rsa = rsa_ca.clone()
+    bad_rsa.rsa_e = [2]
+    assert !verify_rsa_signature(bad_rsa, rsa_sig, rsa_cert.signed_bytes)
+    let bad_ec = ec_ca.clone()
+    bad_ec.ecdsa_point = tampered_last(ec_ca.ecdsa_point)
+    assert !verify_ecdsa_signature(bad_ec, ec_sig, ec_cert.signed_bytes)
+    // Cross-algorithm confusion between the two verifiers.
+    assert !verify_ecdsa_signature(rsa_ca, rsa_sig, rsa_cert.signed_bytes)
+    assert !verify_rsa_signature(ec_ca, ec_sig, ec_cert.signed_bytes)
 }
 
 test "SSH-02 strict kex markers are directional and enforced" {

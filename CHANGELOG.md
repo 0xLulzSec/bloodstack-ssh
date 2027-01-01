@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- RSA/ECDSA certificate authorities now verify:
+  `verify_host_certificate` accepts Ed25519, RSA
+  (`rsa-sha2-256/512`, 2048–8192-bit modulus) and ECDSA
+  (`nistp256/384/521`) CAs via new `verify_rsa_signature` /
+  `verify_ecdsa_signature` (pure Blood over `std.bigint`;
+  security-key CAs still fail closed). Certificate parsing now
+  reads critical options / extensions / reserved in
+  PROTOCOL.certkeys order — user certificates with extensions
+  were previously rejected as carrying an unknown critical
+  option. The certificate struct is re-parsed from its blob
+  before verification, so forged fields cannot substitute a
+  different signed body or validity window.
+
 - Audit fix (breaking): certificates are fully parsed and
   verified — `CertAuthority` now requires a valid host
   certificate (principal, validity window at a caller-supplied

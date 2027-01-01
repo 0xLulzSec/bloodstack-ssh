@@ -565,10 +565,12 @@ pub fn parse_certificate(blob: Vec<u8>) -> Result<Certificate, str> {
     if valid_after >= valid_before {
         return .Err("certificate validity window is empty or inverted")
     }
-    let reserved = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
-    if !reserved.is_empty() {
-        return .Err("certificate reserved field is not empty")
-    }
+    // PROTOCOL.certkeys order after the validity window is
+    // critical options, extensions, then the reserved string.
+    // (Host certificates usually carry all three empty, which
+    // hid a reserved-first misreading that rejected every user
+    // certificate with extensions as an unknown critical
+    // option; pinned by the user-certificate fixtures in tests.)
     let critical_raw = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
     let critical = match parse_option_list(critical_raw, true) {
         .Ok(v) => v,
@@ -578,6 +580,10 @@ pub fn parse_certificate(blob: Vec<u8>) -> Result<Certificate, str> {
     let extensions = match parse_option_list(extensions_raw, false) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
+    }
+    let reserved = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if !reserved.is_empty() {
+        return .Err("certificate reserved field is not empty")
     }
     let signature_key_blob = match r.string_bytes() { .Ok(v) => v, .Err(e) => return .Err(e) }
     let ca = match parse_host_key(signature_key_blob) {
@@ -640,34 +646,70 @@ priv fn signature_algorithm_for_key(key_algorithm: str, sig_algorithm: str) -> b
 // matching the host, validity window containing `now`, no critical
 // options (none are defined for host certificates), the embedded
 // signing key byte-identical to the trusted CA, and a valid CA
-// signature over the certificate body. Only Ed25519 CAs can be
-// signature-checked with the primitives this package has; any
-// other CA fails closed (false) rather than passing unchecked.
+// signature over the certificate body. Ed25519, RSA
+// (rsa-sha2-256/512) and ECDSA (nistp256/384/521) CAs are
+// signature-checked; security-key CAs, whose signed-data
+// construction differs (PROTOCOL.u2f), and any other CA type fail
+// closed (false) rather than passing unchecked. The certificate
+// struct is re-parsed from its blob and must agree field for
+// field, so a hand-forged struct cannot substitute a different
+// signed body, principal list, or validity window.
 pub fn verify_host_certificate(
     cert: Certificate,
     ca_blob: Vec<u8>,
     host: str,
     now: u64,
 ) -> bool {
-    if cert.cert_type != 2 { return false }
-    if !cert.critical_options.is_empty() { return false }
-    if now < cert.valid_after || now > cert.valid_before { return false }
-    if cert.principals.is_empty() { return false }
-    let principal_ok = false
-    for principal in cert.principals {
-        if glob_match(principal, host) { principal_ok = true }
-    }
-    if !principal_ok { return false }
-    if !bytes_equal(cert.signature_key_blob, ca_blob) { return false }
-    let ca = match parse_host_key(ca_blob) { .Ok(v) => v, .Err(_) => return false }
-    let sig = match parse_signature(cert.signature_blob) {
+    let parsed = match parse_certificate(cert.blob) {
         .Ok(v) => v,
         .Err(_) => return false,
     }
-    if ca.algorithm != "ssh-ed25519" || sig.algorithm != "ssh-ed25519" {
+    if parsed.cert_type != cert.cert_type
+        || parsed.valid_after != cert.valid_after
+        || parsed.valid_before != cert.valid_before
+        || parsed.principals.len() != cert.principals.len()
+        || !bytes_equal(parsed.signed_bytes, cert.signed_bytes)
+        || !bytes_equal(parsed.signature_key_blob, cert.signature_key_blob)
+        || !bytes_equal(parsed.signature_blob, cert.signature_blob) {
         return false
     }
-    verify_ed25519_signature(ca, sig, cert.signed_bytes)
+    let pi: u64 = 0
+    loop {
+        if pi >= parsed.principals.len() { break }
+        if parsed.principals[pi] != cert.principals[pi] { return false }
+        pi = pi + 1
+    }
+    if parsed.cert_type != 2 { return false }
+    if !parsed.critical_options.is_empty() { return false }
+    if now < parsed.valid_after || now > parsed.valid_before { return false }
+    if parsed.principals.is_empty() { return false }
+    let principal_ok = false
+    for principal in parsed.principals {
+        if glob_match(principal, host) { principal_ok = true }
+    }
+    if !principal_ok { return false }
+    if !bytes_equal(parsed.signature_key_blob, ca_blob) { return false }
+    let ca = match parse_host_key(ca_blob) { .Ok(v) => v, .Err(_) => return false }
+    if is_certificate_algorithm(ca.algorithm) { return false }
+    let sig = match parse_signature(parsed.signature_blob) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if !signature_algorithm_for_key(ca.algorithm, sig.algorithm) {
+        return false
+    }
+    if ca.algorithm == "ssh-ed25519" {
+        return verify_ed25519_signature(ca, sig, parsed.signed_bytes)
+    }
+    if ca.algorithm == "ssh-rsa" {
+        return verify_rsa_signature(ca, sig, parsed.signed_bytes)
+    }
+    if ca.algorithm == "ecdsa-sha2-nistp256"
+        || ca.algorithm == "ecdsa-sha2-nistp384"
+        || ca.algorithm == "ecdsa-sha2-nistp521" {
+        return verify_ecdsa_signature(ca, sig, parsed.signed_bytes)
+    }
+    false
 }
 
 // ---------- signature blobs ----------
@@ -816,6 +858,444 @@ pub fn verify_ed25519_signature(key: HostKey, sig: Signature, data: Vec<u8>) -> 
         i = i + 1
     }
     std.crypto.ed25519_verify_bytes(raw, data, sig.signature) is .Valid
+}
+
+// ---------- RSA / ECDSA signature verification ----------
+//
+// Pure Blood over std.bigint (public data only: no secret
+// material, so no constant-time requirement on the exponent or
+// scalars, which are the public exponent and signature-derived
+// values). Every entry point re-validates the key components and
+// signature shape instead of trusting that the structs came from
+// the parsers, and every size is capped before arithmetic:
+// RSA modulus 2048..8192 bits with e at most 33 bits (enforced by
+// validate_rsa_components), ECDSA coordinates at most 66 bytes.
+// Any arithmetic failure collapses to false, never to a pass.
+
+priv fn bigint_from_bytes(bs: Vec<u8>) -> Result<std.bigint.BigInt, str> {
+    if bs.len() > 1024 {
+        return .Err("integer exceeds the 1024-byte verification cap")
+    }
+    let mag = big_trim(bs)
+    if mag.is_empty() { return .Ok(std.bigint.BigInt.zero()) }
+    match try std.bigint.BigInt.parse_radix(hex_encode(mag), 16) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("integer magnitude did not parse"),
+    }
+}
+
+priv fn bigint_to_bytes(x: std.bigint.BigInt, len: u64) -> Vec<u8> {
+    // Fixed-width big-endian; empty vec is the fail-closed
+    // sentinel for negative, oversized, or unencodable values.
+    if len == 0 || len > 1024 || std.bigint.BigInt.is_neg(x) {
+        return Vec.new<u8>()
+    }
+    let hex = std.bigint.BigInt.to_str_radix(x, 16)
+    if hex.len() > len * 2 { return Vec.new<u8>() }
+    let padded = hex.clone()
+    loop {
+        if padded.len() >= len * 2 { break }
+        padded = "0${padded}"
+    }
+    match hex_decode(padded) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+priv fn bi(n: u64) -> std.bigint.BigInt {
+    std.bigint.BigInt.from_u64(n)
+}
+
+priv fn mod_norm(
+    a: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> std.bigint.BigInt {
+    if !std.bigint.BigInt.is_pos(m) { return std.bigint.BigInt.zero() }
+    let r = match try std.bigint.BigInt.rem(a, m) {
+        .Ok(v) => v,
+        .Err(_) => return std.bigint.BigInt.zero(),
+    }
+    if std.bigint.BigInt.is_neg(r) {
+        std.bigint.BigInt.add(r, m)
+    } else {
+        r
+    }
+}
+
+priv fn mod_add(
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> std.bigint.BigInt {
+    mod_norm(std.bigint.BigInt.add(a, b), m)
+}
+
+priv fn mod_sub(
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> std.bigint.BigInt {
+    mod_norm(std.bigint.BigInt.sub(a, b), m)
+}
+
+priv fn mod_mul(
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> std.bigint.BigInt {
+    mod_norm(std.bigint.BigInt.mul(a, b), m)
+}
+
+priv fn mod_pow(
+    base: std.bigint.BigInt,
+    exp_bytes: Vec<u8>,
+    m: std.bigint.BigInt,
+) -> std.bigint.BigInt {
+    // Square-and-multiply over at most 1024 exponent bytes; the
+    // callers cap exponents far below that (RSA e <= 33 bits,
+    // ECDSA Fermat exponent one coordinate wide).
+    if exp_bytes.len() > 1024 || !std.bigint.BigInt.is_pos(m) {
+        return std.bigint.BigInt.zero()
+    }
+    let result = mod_norm(std.bigint.BigInt.one(), m)
+    let b = mod_norm(base, m)
+    for byte in exp_bytes {
+        let bit: u64 = 7
+        loop {
+            result = mod_mul(result, result, m)
+            if ((byte.to_u64() >> bit) & 1) == 1 {
+                result = mod_mul(result, b, m)
+            }
+            if bit == 0 { break }
+            bit = bit - 1
+        }
+    }
+    result
+}
+
+priv fn mod_inv_prime(
+    a: std.bigint.BigInt,
+    prime: std.bigint.BigInt,
+    coord_len: u64,
+) -> std.bigint.BigInt {
+    // Fermat inverse a^(p-2) mod p; p and the curve order are
+    // prime for every supported curve. Zero is the fail-closed
+    // sentinel (a == 0 has no inverse).
+    let a_norm = mod_norm(a, prime)
+    if std.bigint.BigInt.is_zero(a_norm) {
+        return std.bigint.BigInt.zero()
+    }
+    let exp = std.bigint.BigInt.sub(prime, bi(2))
+    let exp_bytes = bigint_to_bytes(exp, coord_len)
+    if exp_bytes.len() != coord_len {
+        return std.bigint.BigInt.zero()
+    }
+    mod_pow(a_norm, exp_bytes, prime)
+}
+
+// Verify an rsa-sha2-256 / rsa-sha2-512 signature blob over data
+// with a parsed RSA host key (RFC 8332, PKCS#1 v1.5). The
+// encoded message is reconstructed in full and compared with
+// ct_eq: no DigestInfo prefix parsing, so the classic
+// BER-parsing forgeries have nothing to latch onto.
+pub fn verify_rsa_signature(key: HostKey, sig: Signature, data: Vec<u8>) -> bool {
+    if key.algorithm != "ssh-rsa" { return false }
+    if sig.algorithm != "rsa-sha2-256" && sig.algorithm != "rsa-sha2-512" {
+        return false
+    }
+    match validate_rsa_components(key.rsa_e, key.rsa_n) {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    let n_mag = big_trim(key.rsa_n)
+    let k = n_mag.len()
+    if sig.signature.len() != k { return false }
+    if big_cmp(sig.signature, n_mag) >= 0 { return false }
+    let digest = Vec.new<u8>()
+    let prefix = Vec.new<u8>()
+    if sig.algorithm == "rsa-sha2-256" {
+        digest = vec_of_32(std.crypto.sha256(data))
+        prefix = hex_bytes("3031300d060960864801650304020105000420")
+    } else {
+        for b in std.crypto.sha512(data) { digest.push(b) }
+        prefix = hex_bytes("3051300d060960864801650304020305000440")
+    }
+    let t_len = prefix.len() + digest.len()
+    if k < t_len + 11 { return false }
+    let expected = Vec.new<u8>()
+    expected.push(0)
+    expected.push(1)
+    let ps: u64 = 0
+    loop {
+        if ps >= k - t_len - 3 { break }
+        expected.push(255)
+        ps = ps + 1
+    }
+    expected.push(0)
+    for b in prefix { expected.push(b) }
+    for b in digest { expected.push(b) }
+    let s_val = match bigint_from_bytes(sig.signature) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let n_val = match bigint_from_bytes(n_mag) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let m_val = mod_pow(s_val, big_trim(key.rsa_e), n_val)
+    let em = bigint_to_bytes(m_val, k)
+    if em.len() != k { return false }
+    std.crypto.ct_eq(em, expected)
+}
+
+priv fn ec_coord_len(curve: str) -> u64 {
+    if curve == "nistp256" { return 32 }
+    if curve == "nistp384" { return 48 }
+    if curve == "nistp521" { return 66 }
+    0
+}
+
+priv fn curve_generator(curve: str) -> Vec<Vec<u8>> {
+    if curve == "nistp256" {
+        return [
+            hex_bytes("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+            hex_bytes("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+        ]
+    }
+    if curve == "nistp384" {
+        return [
+            hex_bytes("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"),
+            hex_bytes("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"),
+        ]
+    }
+    if curve == "nistp521" {
+        return [
+            hex_bytes("00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66"),
+            hex_bytes("011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650"),
+        ]
+    }
+    Vec.new<Vec<u8>>()
+}
+
+// Jacobian points as [X, Y, Z] with affine x = X/Z^2, y = Y/Z^3;
+// Z == 0 is the point at infinity. Curve a = -3 throughout.
+priv fn ec_infinity() -> Vec<std.bigint.BigInt> {
+    [std.bigint.BigInt.zero(), std.bigint.BigInt.one(),
+        std.bigint.BigInt.zero()]
+}
+
+priv fn ec_double(
+    pt: Vec<std.bigint.BigInt>,
+    p: std.bigint.BigInt,
+) -> Vec<std.bigint.BigInt> {
+    if std.bigint.BigInt.is_zero(pt[2])
+        || std.bigint.BigInt.is_zero(pt[1]) {
+        return ec_infinity()
+    }
+    let y2 = mod_mul(pt[1], pt[1], p)
+    let s_val = mod_mul(bi(4), mod_mul(pt[0], y2, p), p)
+    let z2 = mod_mul(pt[2], pt[2], p)
+    let m_val = mod_mul(bi(3),
+        mod_mul(mod_sub(pt[0], z2, p), mod_add(pt[0], z2, p), p), p)
+    let x3 = mod_sub(mod_mul(m_val, m_val, p),
+        mod_mul(bi(2), s_val, p), p)
+    let y3 = mod_sub(
+        mod_mul(m_val, mod_sub(s_val, x3, p), p),
+        mod_mul(bi(8), mod_mul(y2, y2, p), p), p)
+    let z3 = mod_mul(bi(2), mod_mul(pt[1], pt[2], p), p)
+    [x3, y3, z3]
+}
+
+priv fn ec_add_mixed(
+    pt: Vec<std.bigint.BigInt>,
+    qx: std.bigint.BigInt,
+    qy: std.bigint.BigInt,
+    p: std.bigint.BigInt,
+) -> Vec<std.bigint.BigInt> {
+    if std.bigint.BigInt.is_zero(pt[2]) {
+        return [qx.clone(), qy.clone(), std.bigint.BigInt.one()]
+    }
+    let z2 = mod_mul(pt[2], pt[2], p)
+    let u2 = mod_mul(qx, z2, p)
+    let s2 = mod_mul(qy, mod_mul(pt[2], z2, p), p)
+    let h = mod_sub(u2, pt[0], p)
+    let r_val = mod_sub(s2, pt[1], p)
+    if std.bigint.BigInt.is_zero(h) {
+        if std.bigint.BigInt.is_zero(r_val) {
+            return ec_double(pt, p)
+        }
+        return ec_infinity()
+    }
+    let h2 = mod_mul(h, h, p)
+    let h3 = mod_mul(h, h2, p)
+    let x3 = mod_sub(mod_sub(mod_mul(r_val, r_val, p), h3, p),
+        mod_mul(bi(2), mod_mul(pt[0], h2, p), p), p)
+    let y3 = mod_sub(
+        mod_mul(r_val, mod_sub(mod_mul(pt[0], h2, p), x3, p), p),
+        mod_mul(pt[1], h3, p), p)
+    let z3 = mod_mul(h, pt[2], p)
+    [x3, y3, z3]
+}
+
+priv fn ec_add(
+    a_pt: Vec<std.bigint.BigInt>,
+    b_pt: Vec<std.bigint.BigInt>,
+    p: std.bigint.BigInt,
+) -> Vec<std.bigint.BigInt> {
+    if std.bigint.BigInt.is_zero(a_pt[2]) { return b_pt.clone() }
+    if std.bigint.BigInt.is_zero(b_pt[2]) { return a_pt.clone() }
+    let z1z1 = mod_mul(a_pt[2], a_pt[2], p)
+    let z2z2 = mod_mul(b_pt[2], b_pt[2], p)
+    let u1 = mod_mul(a_pt[0], z2z2, p)
+    let u2 = mod_mul(b_pt[0], z1z1, p)
+    let s1 = mod_mul(a_pt[1], mod_mul(b_pt[2], z2z2, p), p)
+    let s2 = mod_mul(b_pt[1], mod_mul(a_pt[2], z1z1, p), p)
+    let h = mod_sub(u2, u1, p)
+    let r_val = mod_sub(s2, s1, p)
+    if std.bigint.BigInt.is_zero(h) {
+        if std.bigint.BigInt.is_zero(r_val) {
+            return ec_double(a_pt, p)
+        }
+        return ec_infinity()
+    }
+    let h2 = mod_mul(h, h, p)
+    let h3 = mod_mul(h, h2, p)
+    let x3 = mod_sub(mod_sub(mod_mul(r_val, r_val, p), h3, p),
+        mod_mul(bi(2), mod_mul(u1, h2, p), p), p)
+    let y3 = mod_sub(
+        mod_mul(r_val, mod_sub(mod_mul(u1, h2, p), x3, p), p),
+        mod_mul(s1, h3, p), p)
+    let z3 = mod_mul(h, mod_mul(a_pt[2], b_pt[2], p), p)
+    [x3, y3, z3]
+}
+
+priv fn ec_scalar_mul(
+    scalar: Vec<u8>,
+    qx: std.bigint.BigInt,
+    qy: std.bigint.BigInt,
+    p: std.bigint.BigInt,
+) -> Vec<std.bigint.BigInt> {
+    // Double-and-add over at most 66 scalar bytes (one
+    // coordinate); longer input is refused as infinity, which
+    // the caller treats as verification failure.
+    if scalar.len() > 66 { return ec_infinity() }
+    let result = ec_infinity()
+    for byte in scalar {
+        let bit: u64 = 7
+        loop {
+            result = ec_double(result, p)
+            if ((byte.to_u64() >> bit) & 1) == 1 {
+                result = ec_add_mixed(result, qx, qy, p)
+            }
+            if bit == 0 { break }
+            bit = bit - 1
+        }
+    }
+    result
+}
+
+// Verify an ecdsa-sha2-nistp256/384/521 signature blob over data
+// with a parsed ECDSA host key (RFC 5656: SHA-256/384/512 paired
+// with the curve). The point is re-checked on-curve and r/s
+// re-checked against the order here, not only in the parsers.
+pub fn verify_ecdsa_signature(key: HostKey, sig: Signature, data: Vec<u8>) -> bool {
+    if key.algorithm != "ecdsa-sha2-nistp256"
+        && key.algorithm != "ecdsa-sha2-nistp384"
+        && key.algorithm != "ecdsa-sha2-nistp521" {
+        return false
+    }
+    if sig.algorithm != key.algorithm { return false }
+    let curve = key.algorithm[11..key.algorithm.len()].clone()
+    if key.ecdsa_curve != curve { return false }
+    let coord = ec_coord_len(curve)
+    if coord == 0 { return false }
+    if !ecdsa_point_valid(curve, key.ecdsa_point) { return false }
+    match validate_ecdsa_signature(curve, sig.signature) {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    let inner = reader_new(sig.signature)
+    let r_bytes = match inner.mpint_raw() {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let s_bytes = match inner.mpint_raw() {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    match inner.expect_end() { .Ok(_) => {}, .Err(_) => return false }
+    let params = curve_params(curve)
+    let generator = curve_generator(curve)
+    if params.len() != 3 || generator.len() != 2 { return false }
+    let p_val = match bigint_from_bytes(params[0].clone()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let order = match bigint_from_bytes(params[2].clone()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let gx = match bigint_from_bytes(generator[0].clone()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let gy = match bigint_from_bytes(generator[1].clone()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let qx = match bigint_from_bytes(
+        key.ecdsa_point.slice(1, 1 + coord)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let qy = match bigint_from_bytes(
+        key.ecdsa_point.slice(1 + coord, key.ecdsa_point.len())) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let r_val = match bigint_from_bytes(r_bytes) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let s_val = match bigint_from_bytes(s_bytes) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let digest = Vec.new<u8>()
+    if curve == "nistp256" {
+        digest = vec_of_32(std.crypto.sha256(data))
+    } else if curve == "nistp384" {
+        for b in std.crypto.sha384(data) { digest.push(b) }
+    } else {
+        // SHA-512 output (512 bits) is shorter than the P-521
+        // order, so FIPS 186-4 leftmost-bits truncation is a
+        // no-op here; for P-256/P-384 the digest length equals
+        // the order length exactly.
+        for b in std.crypto.sha512(data) { digest.push(b) }
+    }
+    let z_val = match bigint_from_bytes(digest) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let w = mod_inv_prime(s_val, order, coord)
+    if std.bigint.BigInt.is_zero(w) { return false }
+    let u1 = mod_mul(z_val, w, order)
+    let u2 = mod_mul(r_val, w, order)
+    let u1_bytes = bigint_to_bytes(u1, coord)
+    let u2_bytes = bigint_to_bytes(u2, coord)
+    if u1_bytes.len() != coord || u2_bytes.len() != coord {
+        return false
+    }
+    let pt = ec_add(
+        ec_scalar_mul(u1_bytes, gx, gy, p_val),
+        ec_scalar_mul(u2_bytes, qx, qy, p_val),
+        p_val)
+    if std.bigint.BigInt.is_zero(pt[2]) { return false }
+    let z_inv = mod_inv_prime(pt[2], p_val, coord)
+    if std.bigint.BigInt.is_zero(z_inv) { return false }
+    let x_val = mod_mul(pt[0], mod_mul(z_inv, z_inv, p_val), p_val)
+    mod_norm(x_val, order) == r_val
 }
 
 // ---------- fingerprints ----------

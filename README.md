@@ -121,11 +121,16 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
   extensions, signing key and signature.
   `verify_host_certificate` checks host type, principal,
   validity at a caller-supplied time, and the CA signature
-  (Ed25519 CAs; other CA types fail closed).
+  (Ed25519, RSA `rsa-sha2-256/512`, and ECDSA
+  `nistp256/384/521` CAs; security-key and other CA types fail
+  closed).
 - Signature blob parsing (ECDSA `r`/`s` below the curve order,
   RSA length bounds, security-key flags/counter; `ssh-rsa`
-  SHA-1 signatures refused) and Ed25519 signature verification
-  over caller-supplied data.
+  SHA-1 signatures refused) and signature verification over
+  caller-supplied data: Ed25519, RSA PKCS#1 v1.5
+  (`verify_rsa_signature`, full encoded-message reconstruction
+  compared in constant time), and ECDSA (`verify_ecdsa_signature`,
+  Jacobian point arithmetic over `std.bigint`).
 - OpenSSH SHA256 fingerprints (`SHA256:...`, padding stripped) and
   fingerprint matching.
 - `known_hosts` parsing: plain hosts, comma lists, `*`/`?` wildcards,
@@ -166,7 +171,7 @@ secret material exists.
 blood test .
 ```
 
-38 tests cover RFC 4251 mpint examples, RFC 3174 / RFC 2202 hash
+41 tests cover RFC 4251 mpint examples, RFC 3174 / RFC 2202 hash
 vectors, packet framing bytes and refusal cases, KEXINIT round-trip
 and negotiation preference, and trust-file behaviour against
 fixtures generated with OpenSSH tooling (fingerprints cross-checked

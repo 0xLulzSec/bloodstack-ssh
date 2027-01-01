@@ -80,9 +80,12 @@ Probed against toolchain 0.0.28, the relevant surface is:
   covered (decoding is strict enough to warrant an in-package
   canonical check, which stage 1 does).
 
-Not present in the standard library: X25519 (or any Diffie-Hellman),
-ChaCha20, Poly1305, AES, SHA-1, SHA-512, RSA, ECDSA, bcrypt. Each of
-those would be written in pure Blood or not offered.
+Also present (probed against the 0.0.28 `std.sig`): X25519,
+ChaCha20-Poly1305, AES-GCM, SHA-1 and SHA-384/SHA-512 in
+`std.crypto`, and `std.bigint` arbitrary-precision arithmetic.
+Not present as direct primitives: RSA, ECDSA, bcrypt — RSA/ECDSA
+verification is built in-package over `std.bigint` (below);
+bcrypt would be written in pure Blood or not offered.
 
 ## Feasibility, primitive by primitive
 
@@ -118,19 +121,23 @@ avoids that but is a bigger lift. Deferred: ChaCha20-Poly1305 covers
 modern servers, so AES is compatibility breadth, not a blocker.
 
 **SHA-512** — needed for `curve25519-sha256`? No: that profile is
-SHA-256 throughout. SHA-512 would unlock `rsa-sha2-512`,
-`diffie-hellman-group18-sha512` and the PQ hybrids' hash. It is a
-mechanical port of the SHA-256 structure with 64-bit words; easy
-when wanted.
+SHA-256 throughout. The toolchain's `std.crypto` does provide
+SHA-384/SHA-512 (probed on 0.0.28), and stage 1 now uses them for
+`rsa-sha2-512` and ECDSA P-384/P-521 certificate verification;
+`diffie-hellman-group18-sha512` and the PQ hybrids' hash remain
+transport-stage work.
 
-**RSA verify / ECDSA verify** — RSA verification is a modular
-exponentiation with a small public exponent over 2048–4096-bit
-integers: needs a bignum, then it is easy and the operation is on
-public data. ECDSA P-256 verify needs elliptic-curve point arithmetic
-over a prime field, similar in spirit to X25519 but with more moving
-parts. Both matter only for servers whose host key is RSA/ECDSA;
-Ed25519 host keys are the modern default. Deferred behind the
-transport itself.
+**RSA verify / ECDSA verify** — implemented in stage 1 over
+`std.bigint` (probed on toolchain 0.0.28: `mul`/`rem`/`parse_radix`
+plus `std.crypto` SHA-256/384/512): RSA PKCS#1 v1.5 for
+`rsa-sha2-256/512` with the full encoded message reconstructed and
+compared via `ct_eq`, and ECDSA P-256/P-384/P-521 with Jacobian
+point arithmetic and Fermat inverses. All inputs are public data;
+key components and signature shapes are re-validated inside the
+verifiers and sizes capped (RSA 2048–8192-bit modulus, exponent at
+most 33 bits) before any arithmetic. This covers RSA/ECDSA host
+keys and certificate authorities; security-key signatures, whose
+signed-data construction differs, still fail closed.
 
 **bcrypt_pbkdf + AES-CTR** for encrypted OpenSSH private keys — the
 heaviest lift on the list (Blowfish EksBlowfish key schedule). An
@@ -140,12 +147,13 @@ the OpenSSH private-key *container* is easy; decrypting it is the
 work.
 
 **Certificates** (`ssh-ed25519-cert-v01@openssh.com` and friends) —
-parsing is layer-4 work (fields, principals, validity window,
-options); verification is Ed25519 over the cert body with the CA key
-from a `@cert-authority` known_hosts entry. Feasible once stage 1
-parsing exists; the policy questions (principal matching, critical
-options must be understood or the cert refused) are the real design
-work.
+parsing and host-certificate verification are stage 1: fields,
+principals, validity window, critical options (unknown ones
+refused), and the CA signature over the cert body for Ed25519, RSA
+and ECDSA CAs, with the CA key from a `@cert-authority`
+known_hosts entry. User-certificate verification policy (a
+`verify_user_certificate` analogue) and security-key CAs remain
+open.
 
 ## Protocol traps worth naming early
 
