@@ -1,7 +1,7 @@
 /// Runnable example for bloodstack_ssh; not part of the library.
 Package {
     name: "bloodstack_ssh_example"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "bloodstack_ssh.main"
     caps: [.Stdio]
     deps: [
