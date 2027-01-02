@@ -15,9 +15,11 @@ security audit of your own code.
 
 **Do not open a public issue for a security vulnerability.**
 
-Report it privately through GitHub private vulnerability reporting
-for this repository:
-<https://github.com/0xLulzSec/bloodstack-ssh/security/advisories/new>
+Report it privately. If this repository's GitHub private
+vulnerability reporting form is enabled (Security tab → Report a
+vulnerability), use it. Otherwise use the private contact below.
+
+> Private security contact: **anonymous@rebirth666.com**.
 
 A useful report includes:
 
